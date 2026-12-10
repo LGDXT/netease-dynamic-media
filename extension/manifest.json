@@ -1,16 +1,16 @@
 {
   "manifest_version": 3,
-  "name": "网易云动态头像 & 歌单封面助手",
+  "name": "网易云动态图助手（头像/封面/背景）",
   "short_name": "网易云动态助手",
-  "version": "1.1.0",
-  "description": "在网易云音乐网页版（支持电脑端与手机浏览器桌面模式）一键设置动态头像与批量更换歌单动态封面。",
+  "version": "1.2.0",
+  "description": "在网易云音乐网页版（支持电脑端与手机浏览器桌面模式）一键设置动态头像、歌单与播客动态封面、个人主页动态背景图，支持透明底 PNG / APNG 与纯浏览器端转码。",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "打开网易云动态头像 & 歌单封面助手",
+    "default_title": "打开网易云动态图助手（头像 / 封面 / 背景）",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png"

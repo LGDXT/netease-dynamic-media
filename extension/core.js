@@ -1,5 +1,5 @@
 // ============================================================
-// 网易云音乐 · 动态头像 & 歌单动态封面助手 (Core Engine & UI) v1.1.0
+// 网易云音乐 · 动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面）v1.2.0
 //
 // 原型致谢:
 //   核心绕过思路源自 yuan-dev39 (bilibili: 羽瀕川二八卜) 的开源项目:
@@ -8,12 +8,17 @@
 // 本改写版特性:
 //   1. 动态头像替换 (/api/user/avatar/upload/v1) + 三尺寸字节验帧 + 风控 key 自动扫描兜底
 //   2. 歌单动态封面批量替换 (/api/playlist/cover/update) + 自建歌单列表 + 会话内一键回退原封面
-//   3. 纯浏览器端 GIF/动图 -> 1:1 动画 WebP 转码器 (WebCodecs ImageDecoder + Canvas + 纯 JS RIFF/WEBP 封装)
+//   3. 纯浏览器端 GIF/APNG/动图 -> 动画 WebP 转码器 (WebCodecs ImageDecoder + Canvas + 纯 JS RIFF/WEBP 封装)
 //   4. 手机浏览器完整适配 (v1.1.0):
 //      - 识别无 viewport 桌面版网页在手机上的 980px 虚拟视口并自动按屏幕比例放大触控面板
 //      - 拦截 y.music.163.com/m 移动 H5 跳转页，提供开启「桌面版网站」与单机手机号登录引导
 //      - 实测检测 iOS Safari / WebKit 的 WebP 编码能力，自动降级为 1:1 GIF 原字节直传 + 文件 App 提示
 //   5. 修复 LBS http:// Mixed Content 拦截、18 位 docId 精度丢失，内置 /weapi 自动降级
+//   6. v1.2.0 新增:
+//      - 个人主页动态背景图 (/api/user/background/upload/v1)，保持原图宽高比不强制裁成正方形
+//      - 播客合集 (/api/content/voicelist/cover/upload) 与单集 (/api/voice/workbench/voice/update/cover) 动态封面
+//      - 透明底静态 PNG / 透明 WebP / APNG 支持：解析 PNG 的 IHDR/tRNS/acTL 判定 Alpha 与帧数，
+//        不再误拦静态透明图，原字节直传或 canvas 透明底裁切后以 PNG/WebP 直传，保留 Alpha 通道
 // ============================================================
 (() => {
   'use strict';
@@ -26,7 +31,7 @@
     return;
   }
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const LAUNCHER_ID = 'ncm-dyn-media-launcher';
   const PANEL_ID = 'ncm-dyn-media-panel';
   const DEFAULT_RISK_KEY = 'bd5d2f973ef74cd2a61325a412ae54d9';
@@ -148,27 +153,34 @@
       .replace(/"/g, '&quot;');
 
   // ============================================================
-  // 1. 二进制图像格式、分辨率与真实动画帧数解析（支持 WEBP & GIF）
+  // 1. 解析图像容器中的尺寸、帧数与透明通道标记
   // ============================================================
   function inspectImageBuffer(buf) {
-    const u = new Uint8Array(buf);
-    if (u.length < 12) return { format: 'UNKNOWN', animated: false, frames: 0, width: 0, height: 0 };
+    const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    const unknown = { format: 'UNKNOWN', animated: false, frames: 0, width: 0, height: 0, hasAlpha: false };
+    if (u.length < 12) return unknown;
+    const dv = new DataView(u.buffer, u.byteOffset, u.byteLength);
 
     const head4 = String.fromCharCode(u[0], u[1], u[2], u[3]);
     const head6 = head4 + String.fromCharCode(u[4], u[5]);
 
     if (head4 === 'RIFF' && String.fromCharCode(u[8], u[9], u[10], u[11]) === 'WEBP') {
-      const dv = new DataView(buf);
       let i = 12;
       let anmf = 0;
       let hasAnim = false;
+      let hasAlpha = false;
       let width = 0;
       let height = 0;
-      while (i + 8 <= buf.byteLength) {
+      const end = dv.getUint32(4, true) + 8;
+      if (end < 12 || end > u.length) return unknown;
+      while (i + 8 <= end) {
         const id = String.fromCharCode(u[i], u[i + 1], u[i + 2], u[i + 3]);
         const sz = dv.getUint32(i + 4, true);
         const p = i + 8;
-        if (id === 'VP8X' && sz >= 10 && p + 10 <= u.length) {
+        if (p + sz + (sz & 1) > end) return unknown;
+        if (id === 'ALPH' && sz > 0) hasAlpha = true;
+        if (id === 'VP8X' && sz >= 10) {
+          hasAlpha ||= (u[p] & 0x10) !== 0;
           width = 1 + (u[p + 4] | (u[p + 5] << 8) | (u[p + 6] << 16));
           height = 1 + (u[p + 7] | (u[p + 8] << 8) | (u[p + 9] << 16));
         } else if (!width && id === 'VP8 ' && sz >= 10 && p + 10 <= u.length) {
@@ -176,22 +188,53 @@
             width = (u[p + 6] | (u[p + 7] << 8)) & 0x3fff;
             height = (u[p + 8] | (u[p + 9] << 8)) & 0x3fff;
           }
-        } else if (!width && id === 'VP8L' && sz >= 5 && p + 5 <= u.length && u[p] === 0x2f) {
+        } else if (id === 'VP8L' && sz >= 5 && u[p] === 0x2f) {
           const bits = (u[p + 1] | (u[p + 2] << 8) | (u[p + 3] << 16) | (u[p + 4] << 24)) >>> 0;
-          width = 1 + (bits & 0x3fff);
-          height = 1 + ((bits >>> 14) & 0x3fff);
+          hasAlpha ||= (u[p + 4] & 0x10) !== 0;
+          if (!width) {
+            width = 1 + (bits & 0x3fff);
+            height = 1 + ((bits >>> 14) & 0x3fff);
+          }
         }
         if (id === 'ANIM') hasAnim = true;
         if (id === 'ANMF') anmf++;
-        if (sz > buf.byteLength || i + 8 + sz > buf.byteLength + 1) break;
         i += 8 + sz + (sz & 1);
       }
       const frames = anmf > 0 ? anmf : 1;
-      return { format: 'WEBP', animated: hasAnim && frames > 1, frames, width, height };
+      return { format: 'WEBP', animated: hasAnim && frames > 1, frames, width, height, hasAlpha };
+    }
+
+    if (dv.getUint32(0) === 0x89504e47 && dv.getUint32(4) === 0x0d0a1a0a) {
+      let width = 0, height = 0, frames = 1, hasAlpha = false, animated = false;
+      for (let i = 8; i + 12 <= u.length;) {
+        const size = dv.getUint32(i);
+        const type = String.fromCharCode(...u.subarray(i + 4, i + 8));
+        const p = i + 8;
+        if (p + size + 4 > u.length) return unknown;
+        if (i === 8 && type !== 'IHDR') return unknown;
+        if (type === 'IHDR') {
+          if (i !== 8 || size !== 13) return unknown;
+          width = dv.getUint32(p);
+          height = dv.getUint32(p + 4);
+          if (!width || !height) return unknown;
+          hasAlpha = u[p + 9] === 4 || u[p + 9] === 6;
+        } else if (type === 'tRNS') {
+          hasAlpha = true;
+        } else if (type === 'acTL') {
+          if (size !== 8 || animated) return unknown;
+          frames = dv.getUint32(p);
+          if (!frames) return unknown;
+          animated = true;
+        } else if (type === 'IEND' && size === 0) {
+          return { format: 'PNG', animated, frames, width, height, hasAlpha };
+        }
+        i = p + size + 4;
+      }
+      return unknown;
     }
 
     if (head6 === 'GIF87a' || head6 === 'GIF89a') {
-      if (u.length < 13) return { format: 'GIF', animated: false, frames: 0, width: 0, height: 0 };
+      if (u.length < 13) return { format: 'GIF', animated: false, frames: 0, width: 0, height: 0, hasAlpha: true };
       const width = u[6] | (u[7] << 8);
       const height = u[8] | (u[9] << 8);
       let p = 13;
@@ -217,12 +260,13 @@
           break;
         }
       }
-      return { format: 'GIF', animated: frames > 1, frames: frames || 1, width, height };
+      return { format: 'GIF', animated: frames > 1, frames: frames || 1, width, height, hasAlpha: true };
     }
 
-    if (u[0] === 0xff && u[1] === 0xd8) return { format: 'JPEG', animated: false, frames: 1, width: 0, height: 0 };
-    if (u[0] === 0x89 && head4.slice(1) === 'PNG') return { format: 'PNG', animated: false, frames: 1, width: 0, height: 0 };
-    return { format: head4, animated: false, frames: 1, width: 0, height: 0 };
+    if (u[0] === 0xff && u[1] === 0xd8) {
+      return { format: 'JPEG', animated: false, frames: 1, width: 0, height: 0, hasAlpha: false };
+    }
+    return { format: head4, animated: false, frames: 1, width: 0, height: 0, hasAlpha: false };
   }
 
   // ============================================================
@@ -263,8 +307,8 @@
       const id = String.fromCharCode(u[i], u[i + 1], u[i + 2], u[i + 3]);
       const sz = dv.getUint32(i + 4, true);
       const paddedTotal = 8 + sz + (sz & 1);
-      const chunkBytes = new Uint8Array(paddedTotal);
-      chunkBytes.set(u.subarray(i, Math.min(u.length, i + 8 + sz)), 0);
+      if (paddedTotal > u.length - i) throw new Error('单帧 WebP 数据块不完整');
+      const chunkBytes = u.subarray(i, i + paddedTotal);
 
       if (id === 'ALPH') {
         alphChunk = chunkBytes;
@@ -349,16 +393,90 @@
   }
 
   function canvasToWebpBuffer(canvas, quality) {
+    return canvasToBlobBuffer(canvas, 'image/webp', quality);
+  }
+
+  function canvasToBlobBuffer(canvas, mime, quality) {
     return new Promise((resolve, reject) => {
       canvas.toBlob(
         (blob) => {
-          if (!blob) return reject(new Error('canvas.toBlob 输出为空'));
+          if (!blob) return reject(new Error(`canvas.toBlob 输出为空 (${mime})`));
           blob.arrayBuffer().then(resolve, reject);
         },
-        'image/webp',
+        mime,
         quality
       );
     });
+  }
+
+  const MIME_OF = { GIF: 'image/gif', PNG: 'image/png', WEBP: 'image/webp', JPEG: 'image/jpeg' };
+  const mimeOfFormat = (format) => MIME_OF[format] || '';
+  const decoderMimeOf = (format) => (format === 'PNG' ? 'image/png' : format === 'GIF' ? 'image/gif' : 'image/webp');
+
+  // 计算裁切框与输出尺寸：
+  //   geometry='square'   头像 / 歌单 / 播客封面：按短边正方形裁切，可指定对齐位置
+  //   geometry='preserve' 个人主页背景：完整保留原图宽高比，只按长边限制像素
+  //   geometry='aspect'   指定宽:高裁切（如 16:9）
+  function computeGeometry(srcW, srcH, opts) {
+    const w = Math.max(1, srcW || 1);
+    const h = Math.max(1, srcH || 1);
+    const mode = opts.geometry || 'square';
+    const align = Math.min(100, Math.max(0, opts.alignPercent ?? 50)) / 100;
+
+    let cw = w;
+    let ch = h;
+    if (mode === 'aspect' && Array.isArray(opts.aspect) && opts.aspect[0] > 0 && opts.aspect[1] > 0) {
+      const [rw, rh] = opts.aspect;
+      cw = Math.min(w, Math.max(1, Math.round((h * rw) / rh)));
+      ch = Math.min(h, Math.max(1, Math.round((w * rh) / rw)));
+    } else if (mode === 'square') {
+      cw = ch = Math.min(w, h);
+    }
+
+    const sx = Math.round((w - cw) * align);
+    const sy = Math.round((h - ch) * align);
+    const longest = Math.max(cw, ch);
+    const target = opts.targetSize > 0 ? opts.targetSize : longest;
+    const scale = Math.min(1, target / longest);
+    return {
+      sx,
+      sy,
+      sw: cw,
+      sh: ch,
+      outW: Math.max(1, Math.round(cw * scale)),
+      outH: Math.max(1, Math.round(ch * scale)),
+    };
+  }
+
+  // 静态图导出：优先 PNG（无损保留 Alpha），体积超出时依次尝试 WebP、等比缩小
+  async function exportStaticCanvas(canvas) {
+    let best = { buf: await canvasToBlobBuffer(canvas, 'image/png'), mime: 'image/png' };
+    if (inspectImageBuffer(best.buf).format !== 'PNG') {
+      throw new Error('当前浏览器无法编码 PNG，请换用电脑端 Chrome / Edge');
+    }
+    if (await canBrowserTranscodeWebp()) {
+      try {
+        const webp = await canvasToBlobBuffer(canvas, 'image/webp', 0.92);
+        if (inspectImageBuffer(webp).format === 'WEBP' && webp.byteLength < best.buf.byteLength) {
+          best = { buf: webp, mime: 'image/webp' };
+        }
+      } catch (_) {}
+    }
+    return best;
+  }
+
+  function downscaleCanvas(canvas, scale) {
+    const w = Math.max(1, Math.round(canvas.width * scale));
+    const h = Math.max(1, Math.round(canvas.height * scale));
+    const next = document.createElement('canvas');
+    next.width = w;
+    next.height = h;
+    const ctx = next.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(canvas, 0, 0, w, h);
+    return next;
   }
 
   // 实测探测当前浏览器是否同时支持 ImageDecoder 与 Canvas WebP 编码
@@ -386,7 +504,7 @@
     return _webpTranscodeCap;
   }
 
-  async function transcodeToSquareAnimatedWebp(srcBuf, srcInfo, opts, onProgress) {
+  async function transcodeToAnimatedWebp(srcBuf, srcInfo, opts, onProgress) {
     const canTranscode = await canBrowserTranscodeWebp();
     if (!canTranscode) {
       throw new Error(
@@ -394,16 +512,16 @@
       );
     }
 
-    const mime = srcInfo.format === 'GIF' ? 'image/gif' : 'image/webp';
-    const alignRatio = Math.min(1, Math.max(0, (opts.alignPercent ?? 50) / 100));
-    const baseSide = Math.min(srcInfo.width || 480, srcInfo.height || 480);
-    const initialSize = opts.targetSize > 0 ? opts.targetSize : baseSide;
+    const mime = decoderMimeOf(srcInfo.format);
+    const geo = computeGeometry(srcInfo.width, srcInfo.height, opts);
+    const sceneLabel = opts.geometry === 'square' ? '1:1' : '原比例';
+    const isSquare = geo.outW === geo.outH;
 
     const attempts = [
-      { size: initialSize, quality: 0.80, step: 1 },
-      { size: initialSize, quality: 0.65, step: 1 },
-      { size: Math.min(initialSize, 360), quality: 0.66, step: 2 },
-      { size: Math.min(initialSize, 260), quality: 0.58, step: 2 },
+      { outW: geo.outW, outH: geo.outH, quality: 0.8, step: 1 },
+      { outW: geo.outW, outH: geo.outH, quality: 0.65, step: 1 },
+      { outW: Math.max(1, Math.round(geo.outW * 0.72)), outH: Math.max(1, Math.round(geo.outH * 0.72)), quality: 0.66, step: 2 },
+      { outW: Math.max(1, Math.round(geo.outW * 0.52)), outH: Math.max(1, Math.round(geo.outH * 0.52)), quality: 0.58, step: 2 },
     ];
 
     let lastBuf = null;
@@ -420,8 +538,8 @@
       }
 
       const canvas = document.createElement('canvas');
-      canvas.width = plan.size;
-      canvas.height = plan.size;
+      canvas.width = plan.outW;
+      canvas.height = plan.outH;
       const ctx = canvas.getContext('2d', { willReadFrequently: false });
 
       const encodedFrames = [];
@@ -429,7 +547,10 @@
         for (let i = 0; i < totalFrames; i += plan.step) {
           if (onProgress && (i === 0 || i % 4 === 0 || i + plan.step >= totalFrames)) {
             const tierLabel = aIdx > 0 ? ` (体积超限自动降档 #${aIdx + 1})` : '';
-            onProgress(`浏览器转码 1:1 动画 WebP: ${Math.min(i + 1, totalFrames)}/${totalFrames} 帧${tierLabel}...`);
+            const dimLabel = isSquare ? `${plan.outW}×${plan.outH}` : `${plan.outW}×${plan.outH}`;
+            onProgress(
+              `浏览器转码 ${sceneLabel} 动画 WebP (${dimLabel}): ${Math.min(i + 1, totalFrames)}/${totalFrames} 帧${tierLabel}...`
+            );
           }
 
           let accDurationUs = 0;
@@ -445,14 +566,8 @@
           }
 
           if (!targetFrame) continue;
-          const fw = targetFrame.displayWidth || targetFrame.codedWidth;
-          const fh = targetFrame.displayHeight || targetFrame.codedHeight;
-          const sSide = Math.min(fw, fh);
-          const sx = Math.round((fw - sSide) * alignRatio);
-          const sy = Math.round((fh - sSide) * alignRatio);
-
-          ctx.clearRect(0, 0, plan.size, plan.size);
-          ctx.drawImage(targetFrame, sx, sy, sSide, sSide, 0, 0, plan.size, plan.size);
+          ctx.clearRect(0, 0, plan.outW, plan.outH);
+          ctx.drawImage(targetFrame, geo.sx, geo.sy, geo.sw, geo.sh, 0, 0, plan.outW, plan.outH);
           targetFrame.close();
 
           let durMs = Math.round(accDurationUs / 1000);
@@ -470,9 +585,9 @@
         throw new Error('抽帧后剩余帧数不足 2 帧，请更换帧数更多的动图');
       }
 
-      lastBuf = muxAnimatedWebp(encodedFrames, plan.size, plan.size);
+      lastBuf = muxAnimatedWebp(encodedFrames, plan.outW, plan.outH);
       log(
-        `转码完成 [档位 ${aIdx + 1}]: ${plan.size}x${plan.size}, ${encodedFrames.length} 帧, ${(lastBuf.byteLength / 1024).toFixed(1)} KB`
+        `转码完成 [档位 ${aIdx + 1}]: ${plan.outW}x${plan.outH}, ${encodedFrames.length} 帧, ${(lastBuf.byteLength / 1024).toFixed(1)} KB`
       );
       if (lastBuf.byteLength <= TARGET_SAFE_BYTES) {
         return lastBuf;
@@ -483,44 +598,123 @@
     throw new Error(`动图在多轮降档压制后仍达 ${(lastBuf.byteLength / 1024 / 1024).toFixed(2)} MB (>5MB)，请裁剪时长后再试`);
   }
 
+  // 静态图按场景裁切 / 缩放后导出，全程 clearRect 透明底以保留 Alpha 通道
+  async function reencodeStaticImage(rawBuf, info, opts, onProgress) {
+    if (!info.width || !info.height) {
+      throw new Error(`无法读取「${info.rawName || '所选图片'}」的像素尺寸，请换一张图片再试`);
+    }
+    if (onProgress) onProgress('静态图裁切导出中（保留透明通道）...');
+
+    let bitmap;
+    try {
+      bitmap = await createImageBitmap(new Blob([rawBuf], { type: mimeOfFormat(info.format) || 'image/png' }));
+    } catch (_) {
+      try {
+        bitmap = await createImageBitmap(new Blob([rawBuf]));
+      } catch (err) {
+        throw new Error('当前浏览器无法解码该静态图片，请改用 PNG / WebP / JPEG');
+      }
+    }
+
+    const geo = computeGeometry(info.width, info.height, opts);
+    let canvas = document.createElement('canvas');
+    canvas.width = geo.outW;
+    canvas.height = geo.outH;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, geo.outW, geo.outH);
+    ctx.drawImage(bitmap, geo.sx, geo.sy, geo.sw, geo.sh, 0, 0, geo.outW, geo.outH);
+    if (bitmap.close) bitmap.close();
+
+    let exported = await exportStaticCanvas(canvas);
+    for (let guard = 0; exported.buf.byteLength > MAX_BYTES && guard < 4; guard++) {
+      canvas = downscaleCanvas(canvas, 0.75);
+      exported = await exportStaticCanvas(canvas);
+    }
+    if (exported.buf.byteLength > MAX_BYTES) {
+      throw new Error(
+        `静态图压缩后仍有 ${(exported.buf.byteLength / 1024 / 1024).toFixed(2)} MB (>5MB)，请先手动缩小图片尺寸后再上传`
+      );
+    }
+
+    const outInfo = inspectImageBuffer(exported.buf);
+    const fmtLabel = exported.mime === 'image/png' ? 'PNG' : 'WebP';
+    return {
+      buffer: exported.buf,
+      contentType: exported.mime,
+      info: outInfo,
+      transcoded: true,
+      staticAlpha: (outInfo.format === 'PNG' || outInfo.format === 'WEBP') && outInfo.hasAlpha,
+      modeNote: `裁切为 ${outInfo.width}×${outInfo.height} ${fmtLabel}${outInfo.hasAlpha ? '（保留透明）' : ''}`,
+    };
+  }
+
   async function prepareUploadPayload(file, opts, onProgress) {
     const rawBuf = await file.arrayBuffer();
     const info = inspectImageBuffer(rawBuf);
+    info.rawName = file.name;
+    const scene = opts.scene || 'square';
     log('选中文件检查:', file.name, info, `${(rawBuf.byteLength / 1024).toFixed(1)} KB`);
 
-    if (info.format !== 'WEBP' && info.format !== 'GIF') {
-      throw new Error(
-        `所选文件「${file.name}」是静态图片 (${info.format})。若在 iOS 上选 .webp，请从系统「文件」App 选取原文件，勿从系统相册选取`
-      );
-    }
-    if (!info.animated || info.frames <= 1) {
-      throw new Error(`所选文件「${file.name}」仅包含 ${info.frames} 帧（静态图），上传后不会有动效`);
+    if (info.format === 'UNKNOWN' || !mimeOfFormat(info.format)) {
+      throw new Error(`无法识别的图片格式（${info.format || '未知'}）：请使用 GIF / PNG / APNG / WebP / JPEG`);
     }
 
-    const isSquare = info.width > 0 && info.width === info.height;
     const underLimit = rawBuf.byteLength <= MAX_BYTES;
+    const animated = Boolean(info.animated) && info.frames > 1;
+    const isSquare = info.width > 0 && info.width === info.height;
+    // 个人主页背景图按原比例上传，任何宽高比都合法；头像 / 歌单 / 播客封面要求 1:1
+    const ratioFits = scene === 'background' ? true : isSquare;
     const canTranscode = await canBrowserTranscodeWebp();
 
-    // 1. 已是 <=5MB 的 1:1 动画 WebP：直接原字节秒传（在 WebKit 上即便误勾强制重压也走直传免崩）
-    if (info.format === 'WEBP' && isSquare && underLimit && (!opts.forceTranscode || !canTranscode)) {
-      log('命中零损直传通道：1:1 动画 WebP 原字节直传');
+    // ---------- A. 静态图（含透明底 PNG / 透明 WebP） ----------
+    if (!animated) {
+      if (!info.hasAlpha) {
+        const ok = confirm(
+          `检测到「${file.name}」是普通不透明静态图（既无动效也无透明底）。\n上传后头像 / 封面 / 背景不会产生动画，确定仍要上传吗？`
+        );
+        if (!ok) throw new Error('已取消上传不透明静态图');
+      } else if (!underLimit) {
+        log('静态图体积超限，将裁切压缩后再上传');
+      }
+
+      // 比例已符合场景 + ≤5MB：原字节零损直传，Alpha 通道 100% 保留
+      if (ratioFits && underLimit && !opts.forceTranscode) {
+        const alphaFormat = info.format === 'PNG' || info.format === 'WEBP';
+        log('命中静态原图零损直传通道', info.format);
+        return {
+          buffer: rawBuf,
+          contentType: mimeOfFormat(info.format),
+          info,
+          transcoded: false,
+          staticAlpha: Boolean(info.hasAlpha) && alphaFormat,
+          modeNote: `静态${info.hasAlpha && alphaFormat ? '透明底 ' : ''}${info.format} 原字节直传`,
+        };
+      }
+
+      return await reencodeStaticImage(rawBuf, info, opts, onProgress);
+    }
+
+    // ---------- B. 动画：已是 ≤5MB 且比例合规的动画 WebP 零损直传 ----------
+    if (info.format === 'WEBP' && ratioFits && underLimit && (!opts.forceTranscode || !canTranscode)) {
+      log('命中零损直传通道：动画 WebP 原字节直传');
       return {
         buffer: rawBuf,
         contentType: 'image/webp',
         info,
         transcoded: false,
+        staticAlpha: false,
         modeNote: '原 WebP 零损直传',
       };
     }
 
-    // 2. iOS Safari / WebKit 等不支持网页编码 WebP 的内核：提供 GIF / 非正方形原字节直传降级
+    // ---------- C. iOS Safari / WebKit 等不支持网页编码 WebP 的内核：原字节直传降级 ----------
     if (!canTranscode) {
       if (!underLimit) {
         throw new Error(
           `文件体积 ${(rawBuf.byteLength / 1024 / 1024).toFixed(2)} MB 超过 5MB 上限，且当前浏览器内核（iOS/WebKit）不支持网页端压制 WebP，请先压缩至 ≤5MB 或使用 Android / 电脑端`
         );
       }
-      if (!isSquare) {
+      if (!ratioFits) {
         const ok = confirm(
           `当前浏览器内核（如 iOS Safari）不支持在网页内做 1:1 裁切转码。\n所选动图尺寸为 ${info.width}×${info.height}（非 1:1 正方形），直接原图上传在客户端可能会被拉伸或裁边。\n\n是否仍以原文件字节直接上传？`
         );
@@ -529,23 +723,36 @@
       log('WebKit 兼容降级：使用原文件字节直传 NOS', info.format);
       return {
         buffer: rawBuf,
-        contentType: info.format === 'GIF' ? 'image/gif' : 'image/webp',
+        contentType: mimeOfFormat(info.format),
         info,
         transcoded: false,
+        staticAlpha: false,
         modeNote: `iOS/WebKit 原 ${info.format} 直传`,
       };
     }
 
-    // 3. Chromium / 支持 WebCodecs + WebP 编码的桌面与 Android 浏览器：自动裁切压制为 1:1 动画 WebP
-    const outBuf = await transcodeToSquareAnimatedWebp(rawBuf, info, opts, onProgress);
+    // ---------- D. Chromium / 支持 WebCodecs + WebP 编码：自动裁切压制为动画 WebP ----------
+    const outBuf = await transcodeToAnimatedWebp(rawBuf, info, opts, onProgress);
     const outInfo = inspectImageBuffer(outBuf);
+    outInfo.rawName = file.name;
     return {
       buffer: outBuf,
       contentType: 'image/webp',
       info: outInfo,
       transcoded: true,
-      modeNote: '已自动浏览器转码 1:1 WebP',
+      staticAlpha: false,
+      modeNote: `已自动浏览器转码 ${outInfo.width}×${outInfo.height} 动画 WebP`,
     };
+  }
+
+  // 静态透明图上传后，回读 CDN 校验是否仍保留透明格式（未被压成 JPEG）
+  function alphaVerifyNote(prepared, results) {
+    if (!prepared.staticAlpha) return null;
+    const kept = results.every((r) => r.format === 'PNG' || (r.format === 'WEBP' && r.hasAlpha));
+    const formats = results.map((r) => r.format).join('/');
+    const labels = results.map((r) => r.label).join('、');
+    if (kept) return `✅ 透明底生效！${labels} 均保留透明格式 (${formats})`;
+    return `⚠️ 已提交，但 ${labels} 已退化为 ${formats}（透明通道可能丢失）`;
   }
 
   // ============================================================
@@ -796,6 +1003,130 @@
     return toHttps((detail && detail.playlist && detail.playlist.coverImgUrl) || res.url || '');
   }
 
+  // ---- v1.2.0：个人主页动态背景图（保持原图宽高比） ----
+  async function setDynamicBackgroundFlow(uid, file, transcodeOpts, onProgress) {
+    const prepared = await prepareUploadPayload(file, { ...transcodeOpts, scene: 'background' }, onProgress);
+    const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+
+    if (onProgress) onProgress(`绑定个人主页背景图 (docId=${docId})...`);
+    let res = await postNeteaseApi('/api/user/background/upload/v1', { imgid: String(docId) });
+    if (!res || res.code !== 200) {
+      const checkToken = await acquireRiskCheckToken();
+      if (checkToken) {
+        res = await postNeteaseApi('/api/user/background/upload/v1', { imgid: String(docId), checkToken });
+      }
+    }
+    if (!res || res.code !== 200) {
+      throw new Error(
+        `设置主页背景失败 (code=${res && res.code}): ${(res && (res.message || res.msg)) || JSON.stringify(res)}`
+      );
+    }
+
+    if (onProgress) onProgress('回读个人主页背景与缩略图校验...');
+    let bgUrl = toHttps(res.url || res.backgroundUrl || '');
+    try {
+      const det = await postNeteaseApi(`/api/v1/user/detail/${uid}`, {});
+      if (det && det.profile && det.profile.backgroundUrl) bgUrl = toHttps(det.profile.backgroundUrl);
+    } catch (_) {}
+    if (!bgUrl) bgUrl = `https://p1.music.126.net/${objectKey}.jpg`;
+
+    const verified = await verifyCdnUrls(bgUrl, ['', '400y400']);
+    return { docId, backgroundUrl: verified.cleanBase, prepared, verified: verified.results };
+  }
+
+  // ---- v1.2.0：播客合集（专辑）与单集动态封面 ----
+  async function fetchCreatedVoicelists() {
+    const res = await postNeteaseApi('/api/content/my/created/voicelist', { needFee: 'true' });
+    if (!res || res.code !== 200) {
+      throw new Error(
+        `拉取自建播客合集失败 (code=${res && res.code}): ${(res && (res.message || res.msg)) || JSON.stringify(res).slice(0, 200)}`
+      );
+    }
+    const raw = res.data && Array.isArray(res.data.data) ? res.data.data : Array.isArray(res.data) ? res.data : [];
+    return raw.filter((v) => v && v.voiceListId);
+  }
+
+  async function fetchVoicelistDetail(voicelistId) {
+    const res = await postNeteaseApi('/api/voice/workbench/voicelist/detail', { id: String(voicelistId) });
+    if (!res || res.code !== 200) {
+      throw new Error(`读取播客合集详情失败 (code=${res && res.code})`);
+    }
+    return res.data || {};
+  }
+
+  async function fetchVoicelistVoices(voicelistId, limit = 50, offset = 0) {
+    const res = await postNeteaseApi('/api/voice/workbench/voices/by/voicelist', {
+      voiceListId: String(voicelistId),
+      limit: String(limit),
+      offset: String(offset),
+    });
+    if (!res || res.code !== 200) {
+      throw new Error(
+        `拉取播客单集失败 (code=${res && res.code}): ${(res && (res.message || res.msg)) || JSON.stringify(res).slice(0, 200)}`
+      );
+    }
+    const data = res.data || {};
+    return {
+      list: Array.isArray(data.list) ? data.list : [],
+      total: Number(data.total || (Array.isArray(data.list) ? data.list.length : 0)) || 0,
+    };
+  }
+
+  async function setVoicelistCoverFlow(voicelistId, file, transcodeOpts, onProgress) {
+    const prepared = await prepareUploadPayload(file, transcodeOpts, onProgress);
+    const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+
+    if (onProgress) onProgress(`绑定播客合集封面 (docId=${docId})...`);
+    const res = await postNeteaseApi('/api/content/voicelist/cover/upload', {
+      id: String(voicelistId),
+      coverImgId: String(docId),
+      coverSource: '',
+    });
+    if (!res || res.code !== 200) {
+      throw new Error(
+        `设置播客合集封面失败 (code=${res && res.code}): ${(res && (res.message || res.msg)) || JSON.stringify(res).slice(0, 200)}`
+      );
+    }
+
+    if (onProgress) onProgress('回读播客合集详情与 200y200 缩略图...');
+    let coverUrl = '';
+    try {
+      const detail = await fetchVoicelistDetail(voicelistId);
+      coverUrl = toHttps(detail.coverUrl || '');
+    } catch (_) {}
+    if (!coverUrl) coverUrl = `https://p1.music.126.net/${objectKey}.jpg`;
+
+    const verified = await verifyCdnUrls(coverUrl, ['', '200y200']);
+    return { docId, coverUrl: verified.cleanBase, prepared, verified: verified.results };
+  }
+
+  async function setVoiceCoverFlow(voicelistId, voiceIds, applyAll, file, transcodeOpts, onProgress) {
+    const prepared = await prepareUploadPayload(file, transcodeOpts, onProgress);
+    const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+
+    if (onProgress) onProgress(`提交单集封面 (${applyAll ? '该播客全部单集' : voiceIds.length + ' 集'})...`);
+    const res = await postNeteaseApi('/api/voice/workbench/voice/update/cover', {
+      total: applyAll ? 'true' : 'false',
+      coverImgId: String(docId),
+      radioId: String(voicelistId),
+      voiceList: voiceIds.join(','),
+      filterVoiceList: '',
+    });
+    if (!res || res.code !== 200) {
+      throw new Error(
+        `设置单集封面失败 (code=${res && res.code}): ${(res && (res.message || res.msg)) || JSON.stringify(res).slice(0, 200)}`
+      );
+    }
+    const data = res.data || {};
+    return {
+      docId,
+      prepared,
+      executeType: data.executeType || '',
+      result: data.result,
+      objectKey,
+    };
+  }
+
   async function fetchCurrentUser() {
     const acc = await postNeteaseApi('/api/nuser/account/get', {});
     if (acc && acc.profile && acc.profile.userId) {
@@ -833,8 +1164,8 @@
     return new Promise((resolve) => {
       const input = document.createElement('input');
       input.type = 'file';
-      // 显式附加 .webp,.gif 后缀，兼容 Android 部分文件选择器按扩展名过滤
-      input.accept = 'image/webp,image/gif,.webp,.gif,image/*';
+      // 显式附加扩展名，兼容 Android 部分文件选择器按扩展名过滤（v1.2.0 增加 PNG/APNG 透明底支持）
+      input.accept = 'image/webp,image/gif,image/png,image/apng,.webp,.gif,.png,.apng,image/*';
       input.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0';
       input.onchange = () => {
         const f = input.files && input.files[0];
@@ -865,7 +1196,7 @@
   const launcher = document.createElement('button');
   launcher.id = LAUNCHER_ID;
   launcher.type = 'button';
-  launcher.title = '打开网易云动态头像 & 歌单动态封面助手';
+  launcher.title = '打开网易云动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面）';
   launcher.style.cssText = [
     'position:fixed',
     'right:18px',
@@ -884,7 +1215,7 @@
     'cursor:pointer',
     'touch-action:manipulation',
   ].join(';');
-  launcher.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 6px #fff;"></span><span>动态头像 / 歌单封面</span>`;
+  launcher.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 6px #fff;"></span><span>动态图助手</span>`;
 
   const panel = document.createElement('div');
   panel.id = PANEL_ID;
@@ -913,7 +1244,7 @@
       <div style="min-width:0;">
         <div style="font-weight:700;font-size:14px;color:#fff;display:flex;align-items:center;gap:7px;">
           <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#e60026;"></span>
-          <span>网易云动态头像 & 歌单封面助手</span>
+          <span>网易云动态图助手</span>
           <span style="font-size:10.5px;font-weight:500;padding:1px 6px;border-radius:4px;background:#32323c;color:#aaa;">v${VERSION}</span>
         </div>
         <div id="ncm-dm-user" style="font-size:12px;color:#9c9ca8;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">正在检测登录态...</div>
@@ -929,13 +1260,19 @@
       📱 <b>iOS / WebKit 兼容模式已启用</b>：当前内核不支持在网页内编码 WebP。① 若传 <code>.webp</code> 请从系统<b>「文件」App</b> 选取（勿存系统相册）；② 也可直接选 ≤5MB 的 <code>1:1 .gif</code> 自动走原字节直传。
     </div>
 
-    <!-- 顶部双 Tab 切换 -->
-    <div style="display:flex;background:#1f1f25;border-bottom:1px solid #2e2e38;padding:0 12px;">
-      <button data-tab="avatar" type="button" style="flex:1;padding:10px 8px;border:none;border-bottom:2px solid #e60026;background:transparent;color:#fff;font-weight:600;font-size:13px;cursor:pointer;">
-        👤 动态头像替换
+    <!-- 顶部四 Tab 切换 -->
+    <div id="ncm-dm-tabbar" style="display:flex;background:#1f1f25;border-bottom:1px solid #2e2e38;padding:0 6px;">
+      <button data-tab="avatar" type="button" title="动态头像替换" style="flex:1;padding:9px 4px;border:none;border-bottom:2px solid #e60026;background:transparent;color:#fff;font-weight:600;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap;">
+        👤 头像
       </button>
-      <button data-tab="playlist" type="button" style="flex:1;padding:10px 8px;border:none;border-bottom:2px solid transparent;background:transparent;color:#9c9ca8;font-weight:600;font-size:13px;cursor:pointer;">
-        💿 歌单动态封面（批量）
+      <button data-tab="playlist" type="button" title="歌单动态封面（批量）" style="flex:1;padding:9px 4px;border:none;border-bottom:2px solid transparent;background:transparent;color:#9c9ca8;font-weight:600;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap;">
+        💿 歌单封面
+      </button>
+      <button data-tab="background" type="button" title="个人主页动态背景图" style="flex:1;padding:9px 4px;border:none;border-bottom:2px solid transparent;background:transparent;color:#9c9ca8;font-weight:600;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap;">
+        🖼️ 主页背景
+      </button>
+      <button data-tab="podcast" type="button" title="播客合集与单集动态封面" style="flex:1;padding:9px 4px;border:none;border-bottom:2px solid transparent;background:transparent;color:#9c9ca8;font-weight:600;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap;">
+        🎙️ 播客封面
       </button>
     </div>
 
@@ -951,17 +1288,18 @@
         </select>
       </label>
       <label style="display:flex;align-items:center;gap:5px;">
-        <span>转码边长:</span>
-        <select id="ncm-dm-size" style="padding:2px 6px;border-radius:5px;border:1px solid #3c3c48;background:#24242c;color:#fff;font-size:11.5px;">
-          <option value="auto">按场景自动 (头像240 / 歌单480)</option>
-          <option value="240">240 × 240（轻量）</option>
-          <option value="480">480 × 480（高清）</option>
-          <option value="0">保持原图短边像素</option>
+        <span>转码长边:</span>
+        <select id="ncm-dm-size" title="按场景自动：头像 240 / 歌单与播客封面 480 / 主页背景 1280（仅限制长边，不改变宽高比）" style="padding:2px 6px;border-radius:5px;border:1px solid #3c3c48;background:#24242c;color:#fff;font-size:11.5px;">
+          <option value="auto">自动（按场景）</option>
+          <option value="240">240 px</option>
+          <option value="480">480 px</option>
+          <option value="1280">1280 px</option>
+          <option value="0">原图像素</option>
         </select>
       </label>
-      <label style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="不勾选时：已是 ≤5MB 的 1:1 动画 WebP 会零损秒传；若是 GIF / 非正方形 / >5MB 动图则自动在浏览器内裁切并转为动画 WebP">
+      <label style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="不勾选时：比例已合规且 ≤5MB 的动画 WebP / 透明 PNG 会零损秒传；GIF / APNG / 非正方形 / >5MB 则自动在浏览器内裁切并转为 WebP">
         <input id="ncm-dm-force" type="checkbox" style="accent-color:#e60026;" />
-        <span>已是 1:1 WebP 也强制重压</span>
+        <span>强制重压转码</span>
       </label>
     </div>
 
@@ -989,7 +1327,7 @@
       </div>
 
       <button id="ncm-dm-av-upload" type="button" style="padding:12px 16px;border-radius:9px;border:none;background:linear-gradient(135deg,#e60026,#b8081c);color:#fff;font-weight:700;font-size:13.5px;cursor:pointer;box-shadow:0 6px 18px rgba(230,0,38,0.3);">
-        选择 GIF / 动画 WebP 并设为动态头像
+        选择 GIF / 动画 WebP / 透明 PNG 并设为动态头像
       </button>
 
       <div id="ncm-dm-av-status" style="padding:10px 12px;border-radius:8px;background:#151519;border:1px solid #2b2b34;font-size:12px;color:#9c9ca8;word-break:break-all;">
@@ -1009,6 +1347,38 @@
       </div>
       <div id="ncm-dm-pl-list" style="padding:10px 14px;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;flex:1;display:flex;flex-direction:column;gap:8px;">
         <div style="padding:20px;text-align:center;color:#8e8e98;">正在加载自建歌单...</div>
+      </div>
+    </div>
+
+    <!-- Tab 3: 个人主页动态背景图 -->
+    <div id="ncm-dm-pane-background" style="display:none;flex-direction:column;flex:1;min-height:0;padding:14px;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;gap:12px;">
+      <div style="border:1px solid #31313c;border-radius:10px;overflow:hidden;background:#141418;">
+        <img id="ncm-dm-bg-preview" src="" alt="" style="width:100%;height:150px;object-fit:cover;display:block;background:#101014;" />
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:#9898a6;gap:8px;">
+        <span style="min-width:0;">当前主页背景（原图宽高比，未强制裁成正方形）</span>
+        <a id="ncm-dm-bg-backup" href="#" target="_blank" style="color:#63b3ed;text-decoration:none;flex-shrink:0;">查看原图 ↗</a>
+      </div>
+      <button id="ncm-dm-bg-upload" type="button" style="padding:12px 16px;border-radius:9px;border:none;background:linear-gradient(135deg,#e60026,#b8081c);color:#fff;font-weight:700;font-size:13.5px;cursor:pointer;box-shadow:0 6px 18px rgba(230,0,38,0.3);">
+        选择动图 / 透明底 PNG 并设为主页背景
+      </button>
+      <div id="ncm-dm-bg-status" style="padding:10px 12px;border-radius:8px;background:#151519;border:1px solid #2b2b34;font-size:12px;color:#9c9ca8;word-break:break-all;">
+        就绪：背景图支持任意宽高比（上限 5MB）
+      </div>
+      <div style="font-size:11.5px;color:#858592;line-height:1.6;">
+        • <b>宽高比</b>：背景图按原图比例上传，转码时只限制长边像素（默认 1280），不会被裁成正方形；<br />
+        • <b>透明底</b>：抠图 PNG / 透明 WebP / APNG 均可直传，Alpha 通道原样保留；<br />
+        • <b>生效提示</b>：显示「✅」后刷新个人主页即可查看，客户端可能有本地缓存。
+      </div>
+    </div>
+
+    <!-- Tab 4: 播客合集 & 单集动态封面 -->
+    <div id="ncm-dm-pane-podcast" style="display:none;flex-direction:column;flex:1;min-height:0;">
+      <div style="padding:8px 14px;background:#2d2416;border-bottom:1px solid #4a3a1e;color:#f5c76b;font-size:11px;line-height:1.45;">
+        🎙️ 播客与单集属创作者公开发布内容，封面提交后可能需经平台常规审核才对外刷新。
+      </div>
+      <div id="ncm-dm-pd-list" style="padding:10px 14px;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;flex:1;display:flex;flex-direction:column;gap:8px;">
+        <div style="padding:20px;text-align:center;color:#8e8e98;">正在加载自建播客合集...</div>
       </div>
     </div>
   `;
@@ -1082,16 +1452,22 @@
   function getTranscodeOptions(scene) {
     const alignPercent = parseInt(panel.querySelector('#ncm-dm-align').value, 10) || 50;
     const rawSize = panel.querySelector('#ncm-dm-size').value;
-    let targetSize = scene === 'avatar' ? 240 : 480;
+    const defaults = { avatar: 240, playlist: 480, podcast: 480, background: 1280 };
+    let targetSize = defaults[scene] || 480;
     if (rawSize !== 'auto') targetSize = parseInt(rawSize, 10) || 0;
     const forceTranscode = panel.querySelector('#ncm-dm-force').checked;
-    return { alignPercent, targetSize, forceTranscode };
+    // 背景图保留原图宽高比，其余场景裁切为 1:1
+    return { scene, geometry: scene === 'background' ? 'preserve' : 'square', alignPercent, targetSize, forceTranscode };
   }
 
   // ---- Tab 切换 ----
   const tabBtns = panel.querySelectorAll('[data-tab]');
-  const paneAvatar = panel.querySelector('#ncm-dm-pane-avatar');
-  const panePlaylist = panel.querySelector('#ncm-dm-pane-playlist');
+  const panes = {
+    avatar: panel.querySelector('#ncm-dm-pane-avatar'),
+    playlist: panel.querySelector('#ncm-dm-pane-playlist'),
+    background: panel.querySelector('#ncm-dm-pane-background'),
+    podcast: panel.querySelector('#ncm-dm-pane-podcast'),
+  };
 
   tabBtns.forEach((btn) => {
     btn.onclick = () => {
@@ -1101,8 +1477,16 @@
         b.style.color = active ? '#fff' : '#9c9ca8';
         b.style.borderBottomColor = active ? '#e60026' : 'transparent';
       });
-      paneAvatar.style.display = target === 'avatar' ? 'flex' : 'none';
-      panePlaylist.style.display = target === 'playlist' ? 'flex' : 'none';
+      for (const key of Object.keys(panes)) {
+        if (panes[key]) panes[key].style.display = key === target ? 'flex' : 'none';
+      }
+      // 背景图按原图比例上传，裁切位置选项对其无效，置灰以免误解
+      const alignLabel = panel.querySelector('#ncm-dm-align');
+      if (alignLabel) {
+        const bg = target === 'background';
+        alignLabel.disabled = bg;
+        if (alignLabel.parentElement) alignLabel.parentElement.style.opacity = bg ? '0.4' : '1';
+      }
     };
   });
 
@@ -1162,8 +1546,15 @@
       const allAnim = res.verified.every((r) => r.animated);
       const kb = (res.verified[0].byteLength / 1024).toFixed(1);
       const modeTag = res.prepared.modeNote ? `（${res.prepared.modeNote}）` : '';
+      const alphaNote = alphaVerifyNote(res.prepared, res.verified);
 
-      if (allAnim) {
+      if (alphaNote && alphaNote.indexOf('✅') === 0) {
+        avStatus.style.color = '#3ecf8e';
+        avStatus.textContent = `${alphaNote}，体积 ${kb} KB ${modeTag}`;
+      } else if (alphaNote) {
+        avStatus.style.color = '#f0b429';
+        avStatus.textContent = alphaNote;
+      } else if (allAnim) {
         avStatus.style.color = '#3ecf8e';
         avStatus.textContent = `✅ 动态头像生效！三尺寸字节校验全部通过 [${summary}]，体积 ${kb} KB ${modeTag}`;
       } else {
@@ -1248,7 +1639,14 @@
         const r1 = res.verified[1];
         const kb = (r0.byteLength / 1024).toFixed(1);
         const modeTag = res.prepared.modeNote ? ` [${res.prepared.modeNote}]` : '';
-        if (r0.animated && r1.animated) {
+        const alphaNote = alphaVerifyNote(res.prepared, res.verified);
+        if (alphaNote && alphaNote.indexOf('✅') === 0) {
+          statusEl.style.color = '#3ecf8e';
+          statusEl.textContent = `${alphaNote}，${kb} KB${modeTag}`;
+        } else if (alphaNote) {
+          statusEl.style.color = '#f0b429';
+          statusEl.textContent = alphaNote;
+        } else if (r0.animated && r1.animated) {
           statusEl.style.color = '#3ecf8e';
           statusEl.textContent = `✅ 动态生效！原图 ${r0.frames} 帧 / 200y200 缩略图 ${r1.frames} 帧 (${r0.format}, ${kb} KB)${modeTag}`;
         } else {
@@ -1312,11 +1710,269 @@
     card.querySelector('[data-role="replace"]').click();
   };
 
+  // ---- 主页背景 Tab 交互 ----
+  const bgPreview = panel.querySelector('#ncm-dm-bg-preview');
+  const bgBackup = panel.querySelector('#ncm-dm-bg-backup');
+  const bgUploadBtn = panel.querySelector('#ncm-dm-bg-upload');
+  const bgStatus = panel.querySelector('#ncm-dm-bg-status');
+
+  function updateBackgroundPreview(url) {
+    const clean = toHttps(url || '').split('?')[0];
+    if (!clean) return;
+    bgPreview.src = `${clean}?param=640y320&_t=${Date.now()}`;
+    bgBackup.href = clean;
+  }
+
+  bgUploadBtn.onclick = async () => {
+    if (!currentUser) {
+      bgStatus.style.color = '#ff6b6b';
+      bgStatus.textContent = '请先在网页登录网易云音乐，登录后点右上角「刷新」';
+      return;
+    }
+    const file = await pickLocalFile();
+    if (!file) return;
+    bgUploadBtn.disabled = true;
+    bgUploadBtn.style.opacity = '0.6';
+    bgStatus.style.color = '#f0b429';
+    try {
+      const opts = getTranscodeOptions('background');
+      const res = await setDynamicBackgroundFlow(currentUser.uid, file, opts, (msg) => {
+        bgStatus.textContent = msg;
+      });
+      updateBackgroundPreview(res.backgroundUrl);
+
+      const r0 = res.verified[0] || {};
+      const kb = ((r0.byteLength || 0) / 1024).toFixed(1);
+      const dim = r0.width ? `${r0.width}×${r0.height}` : '未知尺寸';
+      const modeTag = res.prepared.modeNote ? `（${res.prepared.modeNote}）` : '';
+      const alphaNote = alphaVerifyNote(res.prepared, res.verified);
+
+      if (alphaNote && alphaNote.indexOf('✅') === 0) {
+        bgStatus.style.color = '#3ecf8e';
+        bgStatus.textContent = `${alphaNote}，${dim}，${kb} KB ${modeTag}`;
+      } else if (alphaNote) {
+        bgStatus.style.color = '#f0b429';
+        bgStatus.textContent = alphaNote;
+      } else if (r0.animated) {
+        bgStatus.style.color = '#3ecf8e';
+        bgStatus.textContent = `✅ 动态背景生效！原图 ${r0.frames} 帧 ${dim} (${r0.format}, ${kb} KB) ${modeTag}`;
+      } else {
+        bgStatus.style.color = '#3ecf8e';
+        bgStatus.textContent = `✅ 主页背景已更新：${r0.format} ${dim} (${kb} KB) ${modeTag}`;
+      }
+    } catch (err) {
+      bgStatus.style.color = '#ff6b6b';
+      bgStatus.textContent = '❌ ' + (err.message || err);
+      console.error('[网易云动态助手] 主页背景设置失败:', err);
+    } finally {
+      bgUploadBtn.disabled = false;
+      bgUploadBtn.style.opacity = '1';
+    }
+  };
+
+  // ---- 播客 Tab 交互 ----
+  const pdListEl = panel.querySelector('#ncm-dm-pd-list');
+
+  function voiceTitle(vo) {
+    return vo.name || vo.title || vo.voiceName || vo.programName || `单集 ${vo.voiceId}`;
+  }
+
+  function createVoicelistRow(v) {
+    const vid = String(v.voiceListId);
+    const thumb = v.coverUrl ? toHttps(v.coverUrl) : '';
+
+    const row = document.createElement('div');
+    row.dataset.podcast = vid;
+    row.style.cssText = 'background:#23232b;border:1px solid #31313c;border-radius:9px;overflow:hidden;';
+    row.innerHTML = `
+      <div style="display:flex;gap:10px;padding:9px 10px;align-items:center;">
+        <a href="${thumb || 'javascript:void(0)'}" target="_blank" title="查看当前封面原图" style="flex-shrink:0;width:52px;height:52px;border-radius:6px;overflow:hidden;background:#141418;border:1px solid #383844;display:block;">
+          <img data-role="thumb" src="${thumb ? thumb + '?param=120y120' : ''}" style="width:100%;height:100%;object-fit:cover;display:${thumb ? 'block' : 'none'};" />
+        </a>
+        <div style="flex:1;min-width:0;">
+          <div style="font-weight:600;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escHtml(v.voiceListName || '')}">
+            ${escHtml(v.voiceListName || '未命名播客')}
+          </div>
+          <div style="font-size:11.5px;color:#8f8f9b;margin-top:1px;">ID: ${vid}</div>
+          <div data-role="status" style="font-size:11.5px;color:#9c9ca8;margin-top:3px;word-break:break-all;">就绪</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:5px;flex-shrink:0;">
+          <button data-role="cover" type="button" style="padding:6px 9px;border-radius:6px;border:none;background:#c20c0c;color:#fff;font-weight:600;cursor:pointer;font-size:11.5px;white-space:nowrap;">合集封面</button>
+          <button data-role="voices" type="button" style="padding:4px 8px;border-radius:5px;border:1px solid #484854;background:#2c2c34;color:#ccc;cursor:pointer;font-size:11px;white-space:nowrap;">单集封面</button>
+        </div>
+      </div>
+      <div data-role="voicebox" style="display:none;padding:0 10px 10px;"></div>
+    `;
+
+    const imgEl = row.querySelector('[data-role="thumb"]');
+    const linkEl = row.querySelector('a');
+    const statusEl = row.querySelector('[data-role="status"]');
+    const coverBtn = row.querySelector('[data-role="cover"]');
+    const voicesBtn = row.querySelector('[data-role="voices"]');
+    const box = row.querySelector('[data-role="voicebox"]');
+
+    coverBtn.onclick = async () => {
+      const file = await pickLocalFile();
+      if (!file) return;
+      coverBtn.disabled = true;
+      coverBtn.style.opacity = '0.6';
+      statusEl.style.color = '#f0b429';
+      try {
+        const opts = getTranscodeOptions('podcast');
+        const res = await setVoicelistCoverFlow(vid, file, opts, (msg) => {
+          statusEl.textContent = msg;
+        });
+        if (imgEl) {
+          imgEl.src = `${res.coverUrl}?param=120y120&_t=${Date.now()}`;
+          imgEl.style.display = 'block';
+          linkEl.href = res.coverUrl;
+        }
+
+        const r0 = res.verified[0] || {};
+        const r1 = res.verified[1] || {};
+        const kb = ((r0.byteLength || 0) / 1024).toFixed(1);
+        const modeTag = res.prepared.modeNote ? ` [${res.prepared.modeNote}]` : '';
+        const alphaNote = alphaVerifyNote(res.prepared, res.verified);
+
+        if (alphaNote && alphaNote.indexOf('✅') === 0) {
+          statusEl.style.color = '#3ecf8e';
+          statusEl.textContent = `${alphaNote}，${kb} KB${modeTag}`;
+        } else if (alphaNote) {
+          statusEl.style.color = '#f0b429';
+          statusEl.textContent = alphaNote;
+        } else if (r0.animated && r1.animated) {
+          statusEl.style.color = '#3ecf8e';
+          statusEl.textContent = `✅ 合集封面已提交！原图 ${r0.frames} 帧 / 200y200 ${r1.frames} 帧 (${r0.format}, ${kb} KB)${modeTag}`;
+        } else {
+          statusEl.style.color = '#f0b429';
+          statusEl.textContent = `⚠️ 已提交：原图 ${r0.frames || 0} 帧 / 缩略图 ${r1.frames || 0} 帧，建议改用动画 WebP`;
+        }
+      } catch (err) {
+        statusEl.style.color = '#ff6b6b';
+        statusEl.textContent = '❌ ' + (err.message || err);
+        console.error('[网易云动态助手] 播客合集封面失败:', err);
+      } finally {
+        coverBtn.disabled = false;
+        coverBtn.style.opacity = '1';
+      }
+    };
+
+    const renderVoices = async () => {
+      box.style.display = 'block';
+      box.innerHTML = '<div style="padding:8px 0;color:#8e8e98;font-size:11.5px;">正在加载单集列表...</div>';
+
+      let data;
+      try {
+        data = await fetchVoicelistVoices(vid, 50, 0);
+      } catch (err) {
+        box.innerHTML = `<div style="padding:8px 0;color:#ff6b6b;font-size:11.5px;">${escHtml(err.message || err)}</div>`;
+        return;
+      }
+      if (!data.list.length) {
+        box.innerHTML = '<div style="padding:8px 0;color:#8e8e98;font-size:11.5px;">该播客下暂无单集</div>';
+        return;
+      }
+
+      box.innerHTML = `
+        <label style="display:flex;align-items:center;gap:5px;padding:8px 0 6px;font-size:11.5px;color:#b4b4c0;cursor:pointer;border-top:1px dashed #34343f;">
+          <input type="checkbox" data-role="all" style="accent-color:#e60026;flex-shrink:0;" />
+          <span>应用到该播客全部单集（共 ${data.total} 集）</span>
+        </label>
+        <div data-role="vlist" style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;"></div>
+        <button data-role="apply" type="button" style="margin-top:8px;width:100%;padding:8px;border-radius:7px;border:none;background:#c20c0c;color:#fff;font-weight:600;font-size:12px;cursor:pointer;">选择图片并应用单集封面</button>
+      `;
+
+      const vlist = box.querySelector('[data-role="vlist"]');
+      const allBox = box.querySelector('[data-role="all"]');
+      const applyBtn = box.querySelector('[data-role="apply"]');
+
+      for (const vo of data.list) {
+        const line = document.createElement('label');
+        line.style.cssText =
+          'display:flex;align-items:center;gap:6px;padding:3px 4px;font-size:11.5px;color:#d2d2dc;cursor:pointer;border-radius:4px;';
+        const title = voiceTitle(vo);
+        line.innerHTML = `<input type="checkbox" value="${escHtml(String(vo.voiceId))}" style="accent-color:#e60026;flex-shrink:0;" /><span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escHtml(title)}">${escHtml(title)}</span>`;
+        vlist.appendChild(line);
+      }
+
+      allBox.onchange = () => {
+        vlist.querySelectorAll('input[type="checkbox"]').forEach((c) => {
+          c.checked = allBox.checked;
+          c.disabled = allBox.checked;
+        });
+      };
+
+      applyBtn.onclick = async () => {
+        const applyAll = allBox.checked;
+        const checked = Array.from(vlist.querySelectorAll('input[type="checkbox"]'))
+          .filter((c) => c.checked)
+          .map((c) => c.value);
+        const ids = applyAll ? data.list.map((vo) => String(vo.voiceId)) : checked;
+        if (!ids.length) {
+          statusEl.style.color = '#f0b429';
+          statusEl.textContent = '请先勾选至少一个单集，或勾选「全部单集」';
+          return;
+        }
+        const file = await pickLocalFile();
+        if (!file) return;
+        applyBtn.disabled = true;
+        applyBtn.style.opacity = '0.6';
+        statusEl.style.color = '#f0b429';
+        try {
+          const opts = getTranscodeOptions('podcast');
+          const res = await setVoiceCoverFlow(vid, ids, applyAll, file, opts, (msg) => {
+            statusEl.textContent = msg;
+          });
+          const countLabel = applyAll ? `全部 ${ids.length} 集` : `${ids.length} 集`;
+          const modeTag = res.prepared.modeNote ? ` [${res.prepared.modeNote}]` : '';
+          const alphaTag = res.prepared.staticAlpha ? '（透明底已保留）' : '';
+          if (res.result === false) {
+            statusEl.style.color = '#f0b429';
+            statusEl.textContent = `⚠️ 服务端返回 result=false（${countLabel}），请稍后到创作者中心确认是否生效`;
+          } else {
+            statusEl.style.color = '#3ecf8e';
+            statusEl.textContent = `✅ 已提交 ${countLabel}单集封面${alphaTag}${modeTag}${res.executeType ? ' · ' + res.executeType : ''}；平台审核通过后对外刷新`;
+          }
+        } catch (err) {
+          statusEl.style.color = '#ff6b6b';
+          statusEl.textContent = '❌ ' + (err.message || err);
+          console.error('[网易云动态助手] 单集封面失败:', err);
+        } finally {
+          applyBtn.disabled = false;
+          applyBtn.style.opacity = '1';
+        }
+      };
+    };
+
+    voicesBtn.onclick = () => {
+      if (box.style.display === 'none') renderVoices();
+      else box.style.display = 'none';
+    };
+
+    return row;
+  }
+
+  async function loadPodcasts() {
+    pdListEl.innerHTML = '<div style="padding:20px;text-align:center;color:#8e8e98;">正在加载自建播客合集...</div>';
+    try {
+      const lists = await fetchCreatedVoicelists();
+      pdListEl.innerHTML = '';
+      if (!lists.length) {
+        pdListEl.innerHTML =
+          '<div style="padding:18px;text-align:center;color:#8e8e98;line-height:1.6;">当前账号暂无可管理的自建播客合集。<br/>请先在网易云音乐客户端或创作者中心创建播客，再回来刷新。</div>';
+        return;
+      }
+      for (const v of lists) pdListEl.appendChild(createVoicelistRow(v));
+    } catch (err) {
+      pdListEl.innerHTML = `<div style="padding:18px;text-align:center;color:#ff6b6b;">加载失败：${escHtml(err.message || err)}</div>`;
+    }
+  }
+
   const userEl = panel.querySelector('#ncm-dm-user');
 
   async function refreshUserData() {
     userEl.style.color = '#9c9ca8';
-    userEl.textContent = '正在同步账号与歌单...';
+    userEl.textContent = '正在同步账号、歌单与播客...';
     plListEl.innerHTML = '<div style="padding:20px;text-align:center;color:#8e8e98;">正在加载自建歌单...</div>';
     try {
       currentUser = await fetchCurrentUser();
@@ -1325,19 +1981,25 @@
         userEl.textContent = '未登录：请点网页右上角「登录」（手机可点底部其他模式→手机号登录）';
         plListEl.innerHTML =
           '<div style="padding:18px;text-align:center;color:#ff6b6b;">请先在网页登录网易云音乐（手机可点登录框底部「选择其他登录模式 → 手机号登录」），登录后点右上角「刷新」</div>';
+        pdListEl.innerHTML = '<div style="padding:18px;text-align:center;color:#ff6b6b;">请先登录后查看自建播客合集</div>';
         return;
       }
       userEl.style.color = '#9c9ca8';
       userEl.textContent = `当前账号：${currentUser.nickname} (UID: ${currentUser.uid})`;
 
-      if (currentUser.avatarUrl) {
-        updateAvatarPreview(currentUser.avatarUrl);
-      } else {
-        try {
-          const det = await postNeteaseApi(`/api/v1/user/detail/${currentUser.uid}`, {});
-          if (det && det.profile && det.profile.avatarUrl) updateAvatarPreview(det.profile.avatarUrl);
-        } catch (_) {}
-      }
+      // 一次拉取用户详情，同时取头像与主页背景图
+      let profile = null;
+      try {
+        const det = await postNeteaseApi(`/api/v1/user/detail/${currentUser.uid}`, {});
+        profile = (det && det.profile) || null;
+      } catch (_) {}
+
+      const avatarUrl = (profile && profile.avatarUrl) || currentUser.avatarUrl;
+      if (avatarUrl) updateAvatarPreview(avatarUrl);
+      if (profile && profile.backgroundUrl) updateBackgroundPreview(profile.backgroundUrl);
+
+      // 播客合集列表独立加载，失败不影响歌单
+      loadPodcasts();
 
       const playlists = await fetchCreatedPlaylists(currentUser.uid);
       playlists.sort((a, b) => (a.specialType === 5 ? 1 : 0) - (b.specialType === 5 ? 1 : 0));
@@ -1389,6 +2051,9 @@
     muxAnimatedWebp,
     extractSingleFrameWebpPayload,
     canBrowserTranscodeWebp,
+    computeGeometry,
+    prepareUploadPayload,
+    loadPodcasts,
   };
 
   if (document.readyState === 'complete' && typeof performance !== 'undefined' && performance.now() > 4500) {

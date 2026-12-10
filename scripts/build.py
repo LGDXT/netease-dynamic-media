@@ -13,10 +13,10 @@ EXT_DIR = ROOT / "extension"
 DIST_DIR = ROOT / "dist"
 
 USERSCRIPT_HEADER_TPL = """// ==UserScript==
-// @name         网易云动态头像 & 歌单封面助手
+// @name         网易云动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面）
 // @namespace    https://github.com/LGDXT/netease-dynamic-media
 // @version      {version}
-// @description  在网易云音乐网页版（支持电脑端与手机浏览器桌面模式）一键设置动态头像与批量更换歌单动态封面（内置 GIF 1:1 动画 WebP 浏览器转码、iOS GIF 原图直传降级、跳过 op 直传 NOS 与字节级验帧）。
+// @description  在网易云音乐网页版（支持电脑端与手机浏览器桌面模式）一键设置动态头像、歌单与播客（合集/单集）动态封面、个人主页动态背景图；内置 GIF / APNG / 透明底 PNG 浏览器端转码、跳过 op 直传 NOS 与字节级验帧。
 // @author       LGDXT (based on yuan-dev39 / 羽瀕川二八卜)
 // @license      MIT
 // @match        https://music.163.com/*

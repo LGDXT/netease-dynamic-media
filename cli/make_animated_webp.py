@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""可选命令行工具：GIF / 动图 -> 1:1 动画 WebP（同时兼容动态头像与歌单动态封面）。
+"""将 GIF、APNG、动画 WebP 或透明静态 PNG/WebP 转为 WebP。
 
 注：若使用 Chrome / Edge 扩展或油猴脚本，浏览器内已自带纯前端 GIF->WebP 转码器，无需运行本脚本。
 本脚本供批量离线预处理、非 Chromium 浏览器用户或命令行自动化使用。
@@ -11,15 +11,18 @@
     # 歌单封面规格 (480x480，偏上 25% 防人物切头)
     python cli/make_animated_webp.py input.gif cover.webp --size 480 --align 25
 
+    # 保留背景图宽高比，长边输出 960 像素
+    python cli/make_animated_webp.py background.apng background.webp --no-square --size 960
+
     # 批量转换整个文件夹
     python cli/make_animated_webp.py ./gifs ./outputs --size 480
 """
 
 import argparse
-import struct
 import sys
-from collections import Counter
+from io import BytesIO
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 try:
     from PIL import Image
@@ -29,68 +32,70 @@ except ImportError:
 
 
 def load_frames(path: Path):
-    im = Image.open(path)
-    n = getattr(im, "n_frames", 1)
     frames, durations = [], []
-    for i in range(n):
-        im.seek(i)
-        frames.append(im.convert("RGBA"))
-        durations.append(im.info.get("duration", 100) or 100)
-    loop = im.info.get("loop", 0)
-    return im.size, frames, durations, loop
+    with Image.open(path) as im:
+        n = getattr(im, "n_frames", 1)
+        # APNG 可另带一张供普通 PNG 阅读器显示的封面，不参与播放。
+        first = 1 if im.format == "PNG" and im.info.get("default_image") else 0
+        has_alpha = "A" in im.getbands() or "transparency" in im.info
+        if n == 1 and not (im.format in ("PNG", "WEBP") and has_alpha):
+            raise ValueError("静态输入需为带透明通道的 PNG 或 WebP")
+        loop = im.info.get("loop", 0)
+        elapsed = 0.0
+        for i in range(first, n):
+            im.seek(i)
+            frames.append(im.convert("RGBA"))
+            next_elapsed = elapsed + im.info.get("duration", 100)
+            durations.append(round(next_elapsed) - round(elapsed))
+            elapsed = next_elapsed
+        return im.size, frames, durations, loop
 
 
-def crop_square(frame: Image.Image, target_size: int, align_percent: int) -> Image.Image:
-    w, h = frame.size
-    side = min(w, h)
-    ratio = min(1.0, max(0.0, align_percent / 100.0))
-    left = round((w - side) * ratio)
-    top = round((h - side) * ratio)
-    sq = frame.crop((left, top, left + side, top + side))
-    if target_size and target_size > 0 and side != target_size:
-        sq = sq.resize((target_size, target_size), Image.LANCZOS)
-    return sq
+def parse_aspect(value: str):
+    try:
+        w, h = (int(part) for part in value.split(":"))
+        if w > 0 and h > 0:
+            return w, h
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("宽高比格式为两个正整数，如 16:9")
 
 
-def webp_chunks(path: Path):
-    data = path.read_bytes()
-    if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
-        raise ValueError(f"不是合法的 RIFF/WEBP 文件: head={data[:12]!r}")
-    i, out = 12, []
-    while i + 8 <= len(data):
-        cid = data[i : i + 4].decode("latin1")
-        size = struct.unpack("<I", data[i + 4 : i + 8])[0]
-        out.append((cid, size))
-        i += 8 + size + (size & 1)
-    return out
+def geometry(source_size, aspect, size, align):
+    w, h = source_size
+    rw, rh = aspect or source_size
+    cw, ch = min(w, max(1, round(h * rw / rh))), min(h, max(1, round(w * rh / rw)))
+    left, top = round((w - cw) * align / 100), round((h - ch) * align / 100)
+    output = (cw, ch)
+    if size:
+        longest = max(rw, rh)
+        output = (max(1, round(size * rw / longest)), max(1, round(size * rh / longest)))
+    return (left, top, left + cw, top + ch), output
 
 
 def convert_one(
-    src: Path, dst: Path, size: int, align: int, quality: int, method: int, max_frames: int, max_kb: int
+    src: Path, dst: Path, size: int, align: int, quality: int, method: int,
+    max_frames: int, max_kb: int, aspect=(1, 1)
 ) -> int:
     orig_size, frames, durations, loop = load_frames(src)
     print(f"[源图] {src.name}  尺寸={orig_size[0]}x{orig_size[1]}  帧数={len(frames)}  总时长={sum(durations)}ms")
-    if len(frames) <= 1:
-        sys.stderr.write(f"  -> 错误: {src.name} 只有 {len(frames)} 帧（静态图）\n")
-        return 2
-
     if max_frames and len(frames) > max_frames:
-        step = max(1, len(frames) // max_frames)
-        keep = list(range(0, len(frames), step))[:max_frames]
-        frames = [frames[i] for i in keep]
-        durations = [durations[i] * step for i in keep]
+        boundaries = [i * len(frames) // max_frames for i in range(max_frames + 1)]
+        frames = [frames[i] for i in boundaries[:-1]]
+        durations = [sum(durations[a:b]) for a, b in zip(boundaries, boundaries[1:])]
         print(f"  -> 抽帧后保留 {len(frames)} 帧")
 
-    out_frames = [crop_square(f, size, align) for f in frames]
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    box, output_size = geometry(orig_size, aspect, size, align)
+    out_frames = [f.resize(output_size, Image.LANCZOS, box=box) for f in frames]
 
     qualities = [quality] + [q for q in (78, 70, 62, 54) if q < quality]
     kb = 0.0
     used_q = quality
     for q in qualities:
         used_q = q
+        encoded = BytesIO()
         out_frames[0].save(
-            dst,
+            encoded,
             "WEBP",
             save_all=True,
             append_images=out_frames[1:],
@@ -99,36 +104,52 @@ def convert_one(
             quality=q,
             method=method,
         )
-        kb = dst.stat().st_size / 1024.0
+        kb = encoded.tell() / 1024.0
         if kb <= max_kb:
             break
 
-    chunks = Counter(c[0] for c in webp_chunks(dst))
-    nframes = chunks.get("ANMF", 0)
+    encoded.seek(0)
+    with Image.open(encoded) as result:
+        nframes = result.n_frames
     print(
         f"[输出] {dst.name}  尺寸={out_frames[0].size[0]}x{out_frames[0].size[1]}  "
-        f"quality={used_q}  体积={kb:.1f} KB  动画帧(ANMF)={nframes}"
+        f"quality={used_q}  体积={kb:.1f} KB  帧数={nframes}"
     )
-    if nframes <= 1 or chunks.get("ANIM", 0) < 1:
-        sys.stderr.write("  -> 错误: 输出缺少 ANIM/ANMF 动画块\n")
+    if len(frames) > 1 and nframes <= 1:
+        sys.stderr.write("  -> 错误: 转码后仅余一帧，请调整裁切范围或输出尺寸\n")
         return 2
     if kb > max_kb:
         sys.stderr.write(f"  -> 错误: 体积 {kb:.1f} KB > {max_kb} KB，请调小 --size 或设置 --max-frames\n")
         return 3
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=dst.parent, delete=False) as out:
+        temp = Path(out.name)
+    try:
+        temp.write_bytes(encoded.getvalue())
+        temp.replace(dst)
+    finally:
+        temp.unlink(missing_ok=True)
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="GIF -> 网易云动态头像/歌单封面动画 WebP 批量转码工具")
-    ap.add_argument("src", help="输入 GIF 文件或目录")
+    ap = argparse.ArgumentParser(description="将 GIF、APNG、动画 WebP 或透明 PNG/WebP 转为 WebP")
+    ap.add_argument("src", help="输入文件或目录")
     ap.add_argument("dst", help="输出 .webp 文件或目录")
-    ap.add_argument("--size", type=int, default=480, help="正方形边长（头像建议 240，歌单建议 480，0 为保持原短边）")
+    ap.add_argument("--size", type=int, default=480, help="输出长边像素数，默认 480；0 保持裁切后的尺寸")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--no-square", action="store_true", help="保留原宽高比和完整画面")
+    mode.add_argument("--aspect", type=parse_aspect, default=(1, 1), help="按宽:高裁切，如 16:9（默认 1:1）")
     ap.add_argument("--align", type=int, default=50, help="长方形裁切位置百分比 0-100（默认 50 居中，25 偏上防切头）")
     ap.add_argument("--quality", type=int, default=80, help="起始 WebP 质量 1-100（默认 80）")
     ap.add_argument("--method", type=int, default=4, help="WebP 压缩等级 0-6（默认 4）")
     ap.add_argument("--max-frames", type=int, default=0, help="最大保留帧数，0 为不抽帧")
     ap.add_argument("--max-kb", type=int, default=4800, help="体积上限 KB（默认 4800 < 5MB）")
     args = ap.parse_args()
+    if args.size < 0 or args.max_frames < 0 or args.max_kb <= 0:
+        ap.error("尺寸和帧数必须非负，体积上限必须大于零")
+    if not 0 <= args.align <= 100 or not 1 <= args.quality <= 100 or not 0 <= args.method <= 6:
+        ap.error("align 范围为 0–100，quality 范围为 1–100，method 范围为 0–6")
 
     src_path, dst_path = Path(args.src), Path(args.dst)
     if not src_path.exists():
@@ -136,24 +157,29 @@ def main() -> int:
         return 1
 
     if src_path.is_dir():
-        gifs = sorted({*src_path.glob("*.gif"), *src_path.glob("*.GIF")})
-        if not gifs:
-            sys.stderr.write(f"目录内未找到 .gif 文件: {src_path}\n")
+        extensions = {".gif", ".png", ".apng", ".webp"}
+        sources = sorted(p for p in src_path.iterdir() if p.is_file() and p.suffix.lower() in extensions)
+        if not sources:
+            sys.stderr.write(f"目录内未找到 GIF、PNG、APNG 或 WebP: {src_path}\n")
             return 1
-        rc = 0
-        for g in gifs:
-            r = convert_one(
-                g, dst_path / f"{g.stem}.webp", args.size, args.align, args.quality, args.method, args.max_frames, args.max_kb
-            )
-            if r != 0:
-                rc = r
-        return rc
-
-    if dst_path.suffix.lower() != ".webp":
-        dst_path = dst_path / f"{src_path.stem}.webp"
-    return convert_one(
-        src_path, dst_path, args.size, args.align, args.quality, args.method, args.max_frames, args.max_kb
-    )
+        jobs = [(p, dst_path / f"{p.stem}.webp") for p in sources]
+    else:
+        if dst_path.is_dir() or dst_path.suffix.lower() != ".webp":
+            dst_path = dst_path / f"{src_path.stem}.webp"
+        jobs = [(src_path, dst_path)]
+    destinations = {dst.resolve() for _, dst in jobs}
+    if len(destinations) != len(jobs) or destinations.intersection(src.resolve() for src, _ in jobs):
+        ap.error("输出与输入文件或其他输出重名，请调整目录或文件名")
+    status = 0
+    for src, dst in jobs:
+        try:
+            code = convert_one(src, dst, args.size, args.align, args.quality, args.method,
+                               args.max_frames, args.max_kb, None if args.no_square else args.aspect)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"{src.name}: {exc}\n")
+            code = 2
+        status = max(status, code)
+    return status
 
 
 if __name__ == "__main__":
