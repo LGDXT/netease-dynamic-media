@@ -31,9 +31,11 @@ except ImportError:
     sys.exit(1)
 
 
-def load_frames(path: Path):
+def load_frames(path: Path, aspect, size, align, max_frames):
     frames, durations = [], []
     with Image.open(path) as im:
+        if im.format not in ("GIF", "PNG", "WEBP"):
+            raise ValueError("输入需为 GIF、APNG、动画 WebP 或带透明通道的 PNG/WebP")
         n = getattr(im, "n_frames", 1)
         # APNG 可另带一张供普通 PNG 阅读器显示的封面，不参与播放。
         first = 1 if im.format == "PNG" and im.info.get("default_image") else 0
@@ -41,14 +43,31 @@ def load_frames(path: Path):
         if n == 1 and not (im.format in ("PNG", "WEBP") and has_alpha):
             raise ValueError("静态输入需为带透明通道的 PNG 或 WebP")
         loop = im.info.get("loop", 0)
+        if im.format == "GIF":
+            # GIF 记录首轮之后的重复次数，WebP 记录总播放次数。
+            if "loop" not in im.info:
+                loop = 1
+            elif loop > 0:
+                loop = min(65535, loop + 1)
+        if loop > 65535:
+            raise ValueError("源动画循环次数超出 WebP 可表示的范围")
+        box, output_size = geometry(im.size, aspect, size, align)
+        if max(output_size) > 16383:
+            raise ValueError("WebP 输出长边最多 16383 像素，请调小 --size")
+        count = n - first
+        keep = min(max_frames or count, count)
+        # 只保留抽中的缩放帧。跳过的帧仍须解码以合成后续画面并累计时长。
         elapsed = 0.0
-        for i in range(first, n):
-            im.seek(i)
-            frames.append(im.convert("RGBA"))
+        for i in range(count):
+            im.seek(first + i)
+            im.load()  # WebP 在 load 后才报告当前帧时长。
+            if i == len(frames) * count // keep:
+                frames.append(im.convert("RGBA").resize(output_size, Image.LANCZOS, box=box))
+                durations.append(0)
             next_elapsed = elapsed + im.info.get("duration", 100)
-            durations.append(round(next_elapsed) - round(elapsed))
+            durations[-1] += round(next_elapsed) - round(elapsed)
             elapsed = next_elapsed
-        return im.size, frames, durations, loop
+        return im.size, count, frames, durations, loop
 
 
 def parse_aspect(value: str):
@@ -64,7 +83,11 @@ def parse_aspect(value: str):
 def geometry(source_size, aspect, size, align):
     w, h = source_size
     rw, rh = aspect or source_size
-    cw, ch = min(w, max(1, round(h * rw / rh))), min(h, max(1, round(w * rh / rw)))
+    cw, ch = w, h
+    if w * rh > h * rw:
+        cw = max(1, round(h * rw / rh))
+    else:
+        ch = max(1, round(w * rh / rw))
     left, top = round((w - cw) * align / 100), round((h - ch) * align / 100)
     output = (cw, ch)
     if size:
@@ -77,16 +100,10 @@ def convert_one(
     src: Path, dst: Path, size: int, align: int, quality: int, method: int,
     max_frames: int, max_kb: int, aspect=(1, 1)
 ) -> int:
-    orig_size, frames, durations, loop = load_frames(src)
-    print(f"[源图] {src.name}  尺寸={orig_size[0]}x{orig_size[1]}  帧数={len(frames)}  总时长={sum(durations)}ms")
-    if max_frames and len(frames) > max_frames:
-        boundaries = [i * len(frames) // max_frames for i in range(max_frames + 1)]
-        frames = [frames[i] for i in boundaries[:-1]]
-        durations = [sum(durations[a:b]) for a, b in zip(boundaries, boundaries[1:])]
-        print(f"  -> 抽帧后保留 {len(frames)} 帧")
-
-    box, output_size = geometry(orig_size, aspect, size, align)
-    out_frames = [f.resize(output_size, Image.LANCZOS, box=box) for f in frames]
+    orig_size, count, out_frames, durations, loop = load_frames(src, aspect, size, align, max_frames)
+    print(f"[源图] {src.name}  尺寸={orig_size[0]}x{orig_size[1]}  帧数={count}  总时长={sum(durations)}ms")
+    if len(out_frames) < count:
+        print(f"  -> 抽帧后保留 {len(out_frames)} 帧")
 
     qualities = [quality] + [q for q in (78, 70, 62, 54) if q < quality]
     kb = 0.0
@@ -115,20 +132,20 @@ def convert_one(
         f"[输出] {dst.name}  尺寸={out_frames[0].size[0]}x{out_frames[0].size[1]}  "
         f"quality={used_q}  体积={kb:.1f} KB  帧数={nframes}"
     )
-    if len(frames) > 1 and nframes <= 1:
+    if len(out_frames) > 1 and nframes <= 1:
         sys.stderr.write("  -> 错误: 转码后仅余一帧，请调整裁切范围或输出尺寸\n")
         return 2
     if kb > max_kb:
         sys.stderr.write(f"  -> 错误: 体积 {kb:.1f} KB > {max_kb} KB，请调小 --size 或设置 --max-frames\n")
         return 3
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=dst.parent, delete=False) as out:
-        temp = Path(out.name)
+    temp = NamedTemporaryFile(dir=dst.parent, delete=False)
     try:
-        temp.write_bytes(encoded.getvalue())
-        temp.replace(dst)
+        with temp:
+            temp.write(encoded.getbuffer())
+        Path(temp.name).replace(dst)
     finally:
-        temp.unlink(missing_ok=True)
+        Path(temp.name).unlink(missing_ok=True)
     return 0
 
 
@@ -146,8 +163,8 @@ def main() -> int:
     ap.add_argument("--max-frames", type=int, default=0, help="最大保留帧数，0 为不抽帧")
     ap.add_argument("--max-kb", type=int, default=4800, help="体积上限 KB（默认 4800 < 5MB）")
     args = ap.parse_args()
-    if args.size < 0 or args.max_frames < 0 or args.max_kb <= 0:
-        ap.error("尺寸和帧数必须非负，体积上限必须大于零")
+    if not 0 <= args.size <= 16383 or args.max_frames < 0 or args.max_kb <= 0:
+        ap.error("尺寸范围为 0–16383，帧数必须非负，体积上限必须大于零")
     if not 0 <= args.align <= 100 or not 1 <= args.quality <= 100 or not 0 <= args.method <= 6:
         ap.error("align 范围为 0–100，quality 范围为 1–100，method 范围为 0–6")
 
@@ -175,7 +192,7 @@ def main() -> int:
         try:
             code = convert_one(src, dst, args.size, args.align, args.quality, args.method,
                                args.max_frames, args.max_kb, None if args.no_square else args.aspect)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
             sys.stderr.write(f"{src.name}: {exc}\n")
             code = 2
         status = max(status, code)
