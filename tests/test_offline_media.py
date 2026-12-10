@@ -94,6 +94,28 @@ class OfflineMediaTests(unittest.TestCase):
         self.assertFalse((self.root / "collisions").exists())
         self.run_cli(batch / "valid.webp", batch / "valid.webp", expected=2)
 
+    def test_circle_mask_and_cover_frame_insertion(self):
+        colors = [(220, 30, 30, 255), (30, 200, 30, 255), (30, 60, 230, 255)]
+        src_frames = [Image.new("RGBA", (64, 64), c) for c in colors]
+        src = self.root / "three.gif"
+        src_frames[0].save(src, save_all=True, append_images=src_frames[1:], duration=[100, 120, 140], loop=0)
+
+        out = self.root / "circle_cover.webp"
+        self.run_cli("three.gif", "circle_cover.webp", "--size", "64", "--circle", "--cover-frame", "3")
+        with Image.open(out) as im:
+            self.assertEqual(im.n_frames, 4)
+            im.seek(0)
+            im.load()
+            f0 = im.convert("RGBA")
+            self.assertEqual(im.info.get("duration"), 16)
+            # Corner pixel must be fully transparent, center pixel must match frame 3 (blue).
+            self.assertEqual(f0.getpixel((0, 0))[3], 0)
+            self.assertEqual(f0.getpixel((63, 63))[3], 0)
+            center = f0.getpixel((32, 32))
+            self.assertEqual(center[3], 255)
+            self.assertGreater(center[2], 180)
+            self.assertLess(center[0], 80)
+
     def test_invalid_arguments_and_missing_inputs(self):
         for args in (("--size", "16384"), ("--max-frames", "-1"), ("--max-kb", "0"),
                      ("--align", "101"), ("--quality", "0"), ("--method", "7"),

@@ -1,5 +1,5 @@
 // ============================================================
-// 网易云音乐 · 动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面）v1.2.1
+// 网易云音乐 · 动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面）v1.2.2
 //
 // 原型致谢:
 //   核心绕过思路源自 yuan-dev39 (bilibili: 羽瀕川二八卜) 的开源项目:
@@ -31,7 +31,7 @@
     return;
   }
 
-  const VERSION = '1.2.1';
+  const VERSION = '1.2.2';
   const LAUNCHER_ID = 'ncm-dyn-media-launcher';
   const PANEL_ID = 'ncm-dyn-media-panel';
   const DEFAULT_RISK_KEY = 'bd5d2f973ef74cd2a61325a412ae54d9';
@@ -492,6 +492,21 @@
     };
   }
 
+  function drawFrameWithMask(ctx, source, geo, outW, outH, circleMask) {
+    ctx.clearRect(0, 0, outW, outH);
+    if (circleMask) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(outW / 2, outH / 2, Math.min(outW, outH) / 2, 0, Math.PI * 2);
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(source, geo.sx, geo.sy, geo.sw, geo.sh, 0, 0, outW, outH);
+      ctx.restore();
+    } else {
+      ctx.drawImage(source, geo.sx, geo.sy, geo.sw, geo.sh, 0, 0, outW, outH);
+    }
+  }
+
   // 静态图导出：优先 PNG（无损保留 Alpha），体积超出时依次尝试 WebP、等比缩小
   async function exportStaticCanvas(canvas) {
     let best = { buf: await canvasToBlobBuffer(canvas, 'image/png'), mime: 'image/png' };
@@ -559,6 +574,11 @@
     const mime = decoderMimeOf(srcInfo.format);
     const geo = computeGeometry(srcInfo.width, srcInfo.height, opts);
     const sceneLabel = opts.geometry === 'square' ? '1:1' : '原比例';
+    const circleMask = Boolean(opts.circleMask);
+    const coverIdx =
+      Number.isInteger(opts.insertCoverFrameIndex) && opts.insertCoverFrameIndex > 0
+        ? opts.insertCoverFrameIndex
+        : -1;
 
     const attempts = [
       { scale: 1, quality: 0.8 },
@@ -590,6 +610,20 @@
         canvas.width = outW;
         canvas.height = outH;
         const ctx = canvas.getContext('2d');
+        const hasCoverPrefix = coverIdx > 0 && coverIdx < totalFrames;
+        if (hasCoverPrefix) {
+          if (onProgress) onProgress(`插入自定义首帧 (#${coverIdx + 1}, 16ms)...`);
+          const { image: coverImage } = await decoder.decode({ frameIndex: coverIdx });
+          try {
+            drawFrameWithMask(ctx, coverImage, geo, outW, outH, circleMask);
+          } finally {
+            coverImage.close();
+          }
+          const coverWebp = await canvasToWebpBuffer(canvas, plan.quality);
+          const coverParts = extractSingleFrameWebpPayload(coverWebp);
+          encodedBytes += 24 + (coverParts.alphChunk?.length || 0) + coverParts.imageChunk.length;
+          encodedFrames.push({ ...coverParts, durationMs: 16 });
+        }
         let elapsedUs = 0;
         let previousMerged = false;
         for (let i = 0; i < totalFrames; i++) {
@@ -608,15 +642,15 @@
             elapsedUs += image.duration || 100000;
             durationMs = Math.max(1, Math.round(elapsedUs / 1000) - startMs);
             const previous = encodedFrames[encodedFrames.length - 1];
-            if (plan.mergeShortFrames && previous && !previousMerged && i < totalFrames - 1 &&
+            const isCoverSlot = hasCoverPrefix && encodedFrames.length === 1;
+            if (plan.mergeShortFrames && previous && !isCoverSlot && !previousMerged && i < totalFrames - 1 &&
                 previous.durationMs + durationMs <= 84) {
               previous.durationMs += durationMs;
               previousMerged = true;
               continue;
             }
             previousMerged = false;
-            ctx.clearRect(0, 0, outW, outH);
-            ctx.drawImage(image, geo.sx, geo.sy, geo.sw, geo.sh, 0, 0, outW, outH);
+            drawFrameWithMask(ctx, image, geo, outW, outH, circleMask);
           } finally {
             image.close();
           }
@@ -674,8 +708,7 @@
     canvas.height = geo.outH;
     const ctx = canvas.getContext('2d');
     try {
-      ctx.clearRect(0, 0, geo.outW, geo.outH);
-      ctx.drawImage(bitmap, geo.sx, geo.sy, geo.sw, geo.sh, 0, 0, geo.outW, geo.outH);
+      drawFrameWithMask(ctx, bitmap, geo, geo.outW, geo.outH, Boolean(opts.circleMask));
     } finally {
       if (bitmap.close) bitmap.close();
     }
@@ -693,13 +726,14 @@
 
     const outInfo = inspectImageBuffer(exported.buf);
     const fmtLabel = exported.mime === 'image/png' ? 'PNG' : 'WebP';
+    const maskTag = opts.circleMask ? '圆形透明' : outInfo.hasAlpha ? '保留透明' : '';
     return {
       buffer: exported.buf,
       contentType: exported.mime,
       info: outInfo,
       transcoded: true,
       staticAlpha: (outInfo.format === 'PNG' || outInfo.format === 'WEBP') && outInfo.hasAlpha,
-      modeNote: `裁切为 ${outInfo.width}×${outInfo.height} ${fmtLabel}${outInfo.hasAlpha ? '（保留透明）' : ''}`,
+      modeNote: `裁切为 ${outInfo.width}×${outInfo.height} ${fmtLabel}${maskTag ? '（' + maskTag + '）' : ''}`,
     };
   }
 
@@ -719,10 +753,12 @@
     const isSquare = info.width > 0 && info.width === info.height;
     // 个人主页背景图按原比例上传，任何宽高比都合法；头像 / 歌单 / 播客封面要求 1:1
     const ratioFits = scene === 'background' ? true : isSquare;
+    const needCircleMask = Boolean(opts.circleMask);
+    const hasCustomCover = Number.isInteger(opts.insertCoverFrameIndex) && opts.insertCoverFrameIndex > 0;
 
     // ---------- A. 静态图（含透明底 PNG / 透明 WebP） ----------
     if (!animated) {
-      if (!info.hasAlpha) {
+      if (!info.hasAlpha && !needCircleMask) {
         const ok = confirm(
           `检测到「${file.name}」是普通不透明静态图（既无动效也无透明底）。\n上传后头像 / 封面 / 背景不会产生动画，确定仍要上传吗？`
         );
@@ -731,8 +767,8 @@
         log('静态图体积超限，将裁切压缩后再上传');
       }
 
-      // 比例已符合场景 + ≤5MB：原字节零损直传，Alpha 通道 100% 保留
-      if (ratioFits && underLimit && !opts.forceTranscode) {
+      // 比例已符合场景 + ≤5MB + 无需圆形透明裁切：原字节零损直传，Alpha 通道 100% 保留
+      if (ratioFits && underLimit && !opts.forceTranscode && !needCircleMask) {
         const alphaFormat = info.format === 'PNG' || info.format === 'WEBP';
         log('命中静态原图零损直传通道', info.format);
         return {
@@ -749,7 +785,7 @@
     }
 
     // ---------- B. 动画：已是 ≤5MB 且比例合规的动画 WebP 零损直传 ----------
-    if (info.format === 'WEBP' && ratioFits && underLimit && !opts.forceTranscode) {
+    if (info.format === 'WEBP' && ratioFits && underLimit && !opts.forceTranscode && !needCircleMask && !hasCustomCover) {
       log('命中零损直传通道：动画 WebP 原字节直传');
       return {
         buffer: rawBuf,
@@ -787,20 +823,24 @@
 
     // ---------- D. Chromium / 支持 WebCodecs + WebP 编码：自动裁切压制为动画 WebP ----------
     const outBuf = await transcodeToAnimatedWebp(rawBuf, info, opts, onProgress,
-      underLimit && ratioFits && !opts.forceTranscode);
+      underLimit && ratioFits && !opts.forceTranscode && !needCircleMask && !hasCustomCover);
     if (outBuf === rawBuf) {
       return { buffer: rawBuf, contentType: mimeOfFormat(info.format), info, transcoded: false,
         staticAlpha: false, modeNote: `保留原 ${info.format} 全部 ${info.frames} 帧` };
     }
     const outInfo = inspectImageBuffer(outBuf);
     outInfo.rawName = file.name;
+    const extras = [];
+    if (needCircleMask) extras.push('圆形透明');
+    if (hasCustomCover) extras.push(`插帧#${opts.insertCoverFrameIndex + 1}(16ms)`);
+    const extraTag = extras.length ? `，${extras.join(' + ')}` : '';
     return {
       buffer: outBuf,
       contentType: 'image/webp',
       info: outInfo,
       transcoded: true,
       staticAlpha: false,
-      modeNote: `动画 WebP ${outInfo.width}×${outInfo.height}，原 ${info.frames} 帧 → 输出 ${outInfo.frames} 帧`,
+      modeNote: `动画 WebP ${outInfo.width}×${outInfo.height}，原 ${info.frames} 帧 → 输出 ${outInfo.frames} 帧${extraTag}`,
     };
   }
 
@@ -1460,6 +1500,47 @@
         </div>
       </div>
 
+      <div id="ncm-dm-av-options" style="padding:10px 12px;border-radius:9px;background:#202028;border:1px solid #30303b;display:flex;flex-direction:column;gap:7px;font-size:12px;color:#d2d2dc;">
+        <label style="display:flex;align-items:flex-start;gap:7px;cursor:pointer;">
+          <input id="ncm-dm-av-circle-mask" type="checkbox" checked style="accent-color:#e60026;margin-top:2px;flex-shrink:0;" />
+          <span><b>圆形透明裁切</b><span style="color:#9898a6;">（四角透明，防部分客户端动态头像露出四个白角）</span></span>
+        </label>
+        <label style="display:flex;align-items:flex-start;gap:7px;cursor:pointer;">
+          <input id="ncm-dm-av-pick-cover" type="checkbox" style="accent-color:#e60026;margin-top:2px;flex-shrink:0;" />
+          <span><b>上传前自选首帧</b><span style="color:#9898a6;">（插入 16ms 封面帧，优化评论区静态首帧展示）</span></span>
+        </label>
+      </div>
+
+      <div id="ncm-dm-av-frame-picker" style="display:none;padding:12px;border-radius:10px;background:#23232b;border:1px solid #444455;flex-direction:column;gap:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div style="font-weight:600;color:#fff;font-size:12.5px;">选择评论区展示的首帧（16ms 插帧）</div>
+          <span id="ncm-dm-fp-counter" style="font-size:11.5px;color:#f0b429;">第 1 / 1 帧</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <div style="display:flex;gap:8px;flex-shrink:0;">
+            <div style="text-align:center;">
+              <canvas id="ncm-dm-fp-circle" width="66" height="66" style="width:66px;height:66px;border-radius:50%;background:#141418;border:2px solid #e60026;display:block;"></canvas>
+              <div style="font-size:10px;color:#8d8d99;margin-top:3px;">评论区圆形</div>
+            </div>
+            <div style="text-align:center;">
+              <canvas id="ncm-dm-fp-square" width="66" height="66" style="width:66px;height:66px;border-radius:8px;background:#141418;border:1px solid #383844;display:block;"></canvas>
+              <div style="font-size:10px;color:#8d8d99;margin-top:3px;">方形原帧</div>
+            </div>
+          </div>
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:7px;">
+            <input id="ncm-dm-fp-range" type="range" min="0" max="0" value="0" style="width:100%;accent-color:#e60026;cursor:pointer;" />
+            <div style="display:flex;gap:6px;">
+              <button id="ncm-dm-fp-prev" type="button" style="flex:1;padding:4px 8px;border-radius:5px;border:1px solid #484854;background:#2c2c34;color:#ddd;cursor:pointer;font-size:11.5px;">◀ 上一帧</button>
+              <button id="ncm-dm-fp-next" type="button" style="flex:1;padding:4px 8px;border-radius:5px;border:1px solid #484854;background:#2c2c34;color:#ddd;cursor:pointer;font-size:11.5px;">下一帧 ▶</button>
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="ncm-dm-fp-confirm" type="button" style="flex:1;padding:8px 12px;border-radius:7px;border:none;background:linear-gradient(135deg,#e60026,#b8081c);color:#fff;font-weight:700;font-size:12.5px;cursor:pointer;">确认以此帧为首帧并上传</button>
+          <button id="ncm-dm-fp-cancel" type="button" style="padding:8px 12px;border-radius:7px;border:1px solid #484854;background:#2c2c34;color:#ccc;cursor:pointer;font-size:12px;">取消</button>
+        </div>
+      </div>
+
       <button id="ncm-dm-av-upload" type="button" style="padding:12px 16px;border-radius:9px;border:none;background:linear-gradient(135deg,#e60026,#b8081c);color:#fff;font-weight:700;font-size:13.5px;cursor:pointer;box-shadow:0 6px 18px rgba(230,0,38,0.3);">
         选择 GIF / 动画 WebP / 透明 PNG 并设为动态头像
       </button>
@@ -1573,11 +1654,17 @@
   window.addEventListener('resize', applyResponsiveLayout);
   window.addEventListener('orientationchange', () => setTimeout(applyResponsiveLayout, 150));
 
-  // 检测内核 WebP 编码能力，在 iOS / WebKit 上自动展示提示并禁用无效转码控件
+  // 检测内核 WebP 编码能力，在 iOS / WebKit 上自动展示提示并禁用不支持的转码选项
   canBrowserTranscodeWebp().then((supported) => {
     if (!supported) {
       const tip = panel.querySelector('#ncm-dm-webkit-tip');
       if (tip) tip.style.display = 'block';
+      const avOpts = panel.querySelector('#ncm-dm-av-options');
+      if (avOpts) avOpts.style.display = 'none';
+      const cm = panel.querySelector('#ncm-dm-av-circle-mask');
+      if (cm) cm.checked = false;
+      const pc = panel.querySelector('#ncm-dm-av-pick-cover');
+      if (pc) pc.checked = false;
     }
   });
 
@@ -1588,8 +1675,16 @@
     let targetSize = defaults[scene] || 480;
     if (rawSize !== 'auto') targetSize = parseInt(rawSize, 10) || 0;
     const forceTranscode = panel.querySelector('#ncm-dm-force').checked;
+    const circleMask = scene === 'avatar' && Boolean(panel.querySelector('#ncm-dm-av-circle-mask')?.checked);
     // 背景图保留原图宽高比，其余场景裁切为 1:1
-    return { scene, geometry: scene === 'background' ? 'preserve' : 'square', alignPercent, targetSize, forceTranscode };
+    return {
+      scene,
+      geometry: scene === 'background' ? 'preserve' : 'square',
+      alignPercent,
+      targetSize,
+      forceTranscode,
+      circleMask,
+    };
   }
 
   // ---- Tab 切换 ----
@@ -1629,6 +1724,96 @@
   const avCheckBtn = panel.querySelector('#ncm-dm-av-check');
   const avUploadBtn = panel.querySelector('#ncm-dm-av-upload');
   const avStatus = panel.querySelector('#ncm-dm-av-status');
+  const avPickCoverBox = panel.querySelector('#ncm-dm-av-pick-cover');
+  const avFramePicker = panel.querySelector('#ncm-dm-av-frame-picker');
+  const fpCounter = panel.querySelector('#ncm-dm-fp-counter');
+  const fpCircleCanvas = panel.querySelector('#ncm-dm-fp-circle');
+  const fpSquareCanvas = panel.querySelector('#ncm-dm-fp-square');
+  const fpRange = panel.querySelector('#ncm-dm-fp-range');
+  const fpPrevBtn = panel.querySelector('#ncm-dm-fp-prev');
+  const fpNextBtn = panel.querySelector('#ncm-dm-fp-next');
+  const fpConfirmBtn = panel.querySelector('#ncm-dm-fp-confirm');
+  const fpCancelBtn = panel.querySelector('#ncm-dm-fp-cancel');
+  let activeFramePickerCleanup = null;
+
+  function closeAvatarFramePicker() {
+    if (activeFramePickerCleanup) {
+      const fn = activeFramePickerCleanup;
+      activeFramePickerCleanup = null;
+      fn();
+    }
+    avFramePicker.style.display = 'none';
+  }
+
+  async function pickAvatarCoverFrame(file, baseOpts) {
+    closeAvatarFramePicker();
+    if (!(await canBrowserTranscodeWebp())) return 0;
+    const rawBuf = await file.arrayBuffer();
+    const info = inspectImageBuffer(rawBuf);
+    if (!info.animated || info.frames <= 1) return 0;
+    const mime = decoderMimeOf(info.format);
+    if (!(await ImageDecoder.isTypeSupported(mime))) return 0;
+
+    const decoder = new ImageDecoder({ data: rawBuf, type: mime, preferAnimation: true });
+    await decoder.tracks.ready;
+    const totalFrames = decoder.tracks.selectedTrack?.frameCount || info.frames;
+    if (totalFrames <= 1) {
+      decoder.close();
+      return 0;
+    }
+
+    return await new Promise((resolve) => {
+      let currentIdx = 0;
+      let renderSeq = 0;
+      let settled = false;
+      const geo = computeGeometry(info.width, info.height, baseOpts);
+      const circleCtx = fpCircleCanvas.getContext('2d');
+      const squareCtx = fpSquareCanvas.getContext('2d');
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        activeFramePickerCleanup = null;
+        avFramePicker.style.display = 'none';
+        try {
+          decoder.close();
+        } catch (_) {}
+        resolve(result);
+      };
+      activeFramePickerCleanup = () => finish(null);
+
+      const renderFrame = async (idx) => {
+        currentIdx = Math.max(0, Math.min(totalFrames - 1, idx));
+        fpRange.value = String(currentIdx);
+        fpCounter.textContent = `第 ${currentIdx + 1} / ${totalFrames} 帧`;
+        fpConfirmBtn.textContent =
+          currentIdx === 0 ? '保持原首帧并上传' : `确认以第 ${currentIdx + 1} 帧为首帧（16ms）并上传`;
+        const seq = ++renderSeq;
+        try {
+          const { image } = await decoder.decode({ frameIndex: currentIdx });
+          try {
+            if (seq !== renderSeq || settled) return;
+            drawFrameWithMask(circleCtx, image, geo, 66, 66, true);
+            drawFrameWithMask(squareCtx, image, geo, 66, 66, Boolean(baseOpts.circleMask));
+          } finally {
+            image.close();
+          }
+        } catch (_) {}
+      };
+
+      fpRange.min = '0';
+      fpRange.max = String(totalFrames - 1);
+      fpRange.value = '0';
+      fpRange.oninput = () => renderFrame(parseInt(fpRange.value, 10) || 0);
+      fpPrevBtn.onclick = () => renderFrame(currentIdx - 1);
+      fpNextBtn.onclick = () => renderFrame(currentIdx + 1);
+      fpConfirmBtn.onclick = () => finish(currentIdx);
+      fpCancelBtn.onclick = () => finish(null);
+
+      avFramePicker.style.display = 'flex';
+      renderFrame(0);
+    });
+  }
 
   function updateAvatarPreview(url) {
     const clean = mediaUrl(url);
@@ -1675,6 +1860,7 @@
       avStatus.textContent = '请先登录网易云音乐，登录后点「刷新」';
       return;
     }
+    closeAvatarFramePicker();
     const file = await pickLocalFile();
     if (!file || currentUser?.uid !== user.uid) return;
     avUploadBtn.disabled = true;
@@ -1682,6 +1868,16 @@
     avStatus.style.color = '#f0b429';
     try {
       const opts = getTranscodeOptions('avatar');
+      if (avPickCoverBox && avPickCoverBox.checked) {
+        avStatus.textContent = '正在加载动图帧，请在上方预览器选择首帧...';
+        const chosenIdx = await pickAvatarCoverFrame(file, opts);
+        if (chosenIdx === null || currentUser?.uid !== user.uid) {
+          avStatus.style.color = '#9c9ca8';
+          avStatus.textContent = '已取消选择首帧';
+          return;
+        }
+        if (chosenIdx > 0) opts.insertCoverFrameIndex = chosenIdx;
+      }
       const res = await setDynamicAvatarFlow(file, opts, (msg) => {
         avStatus.textContent = msg;
       });
@@ -1694,6 +1890,7 @@
       avStatus.textContent = '❌ ' + (err.message || err);
       console.error('[网易云动态助手] 头像设置失败:', err);
     } finally {
+      closeAvatarFramePicker();
       avUploadBtn.disabled = false;
       avUploadBtn.style.opacity = '1';
     }
@@ -2121,6 +2318,7 @@
   async function refreshUserData() {
     const request = ++refreshRequest;
     ++podcastRequest;
+    closeAvatarFramePicker();
     currentUser = null;
     updateAvatarPreview('');
     updateBackgroundPreview('');

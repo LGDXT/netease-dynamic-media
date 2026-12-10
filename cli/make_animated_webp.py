@@ -25,13 +25,27 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageChops, ImageDraw
 except ImportError:
     sys.stderr.write("缺少 Pillow，请先安装: python -m pip install pillow\n")
     sys.exit(1)
 
 
-def load_frames(path: Path, aspect, size, align, max_frames):
+def apply_circle_mask(frame: Image.Image) -> Image.Image:
+    w, h = frame.size
+    mask = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(mask)
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    draw.ellipse((left, top, left + side - 1, top + side - 1), fill=255)
+    out = frame.convert("RGBA")
+    r, g, b, a = out.split()
+    out.putalpha(ImageChops.darker(a, mask))
+    return out
+
+
+def load_frames(path: Path, aspect, size, align, max_frames, circle: bool = False, cover_frame: int = 0):
     frames, durations = [], []
     with Image.open(path) as im:
         if im.format not in ("GIF", "PNG", "WEBP"):
@@ -40,8 +54,8 @@ def load_frames(path: Path, aspect, size, align, max_frames):
         # APNG 可另带一张供普通 PNG 阅读器显示的封面，不参与播放。
         first = 1 if im.format == "PNG" and im.info.get("default_image") else 0
         has_alpha = "A" in im.getbands() or "transparency" in im.info
-        if n == 1 and not (im.format in ("PNG", "WEBP") and has_alpha):
-            raise ValueError("静态输入需为带透明通道的 PNG 或 WebP")
+        if n == 1 and not circle and not (im.format in ("PNG", "WEBP") and has_alpha):
+            raise ValueError("静态输入需为带透明通道的 PNG 或 WebP（或启用 --circle 圆形透明裁切）")
         loop = im.info.get("loop", 0)
         if im.format == "GIF":
             # GIF 记录首轮之后的重复次数，WebP 记录总播放次数。
@@ -55,18 +69,32 @@ def load_frames(path: Path, aspect, size, align, max_frames):
         if max(output_size) > 16383:
             raise ValueError("WebP 输出长边最多 16383 像素，请调小 --size")
         count = n - first
+        if cover_frame > count:
+            raise ValueError(f"--cover-frame {cover_frame} 超出动画总帧数 {count}")
         keep = min(max_frames or count, count)
         # 只保留抽中的缩放帧。跳过的帧仍须解码以合成后续画面并累计时长。
         elapsed = 0.0
+        cover_img = None
         for i in range(count):
             im.seek(first + i)
             im.load()  # WebP 在 load 后才报告当前帧时长。
-            if i == len(frames) * count // keep:
-                frames.append(im.convert("RGBA").resize(output_size, Image.LANCZOS, box=box))
-                durations.append(0)
+            need_keep = i == len(frames) * count // keep
+            need_cover = cover_frame > 1 and (i + 1) == cover_frame
+            if need_keep or need_cover:
+                rendered = im.convert("RGBA").resize(output_size, Image.LANCZOS, box=box)
+                if circle:
+                    rendered = apply_circle_mask(rendered)
+                if need_cover:
+                    cover_img = rendered.copy()
+                if need_keep:
+                    frames.append(rendered)
+                    durations.append(0)
             next_elapsed = elapsed + im.info.get("duration", 100)
             durations[-1] += round(next_elapsed) - round(elapsed)
             elapsed = next_elapsed
+        if cover_img is not None and len(frames) > 1:
+            frames.insert(0, cover_img)
+            durations.insert(0, 16)
         return im.size, count, frames, durations, loop
 
 
@@ -98,9 +126,11 @@ def geometry(source_size, aspect, size, align):
 
 def convert_one(
     src: Path, dst: Path, size: int, align: int, quality: int, method: int,
-    max_frames: int, max_kb: int, aspect=(1, 1)
+    max_frames: int, max_kb: int, aspect=(1, 1), circle: bool = False, cover_frame: int = 0
 ) -> int:
-    orig_size, count, out_frames, durations, loop = load_frames(src, aspect, size, align, max_frames)
+    orig_size, count, out_frames, durations, loop = load_frames(
+        src, aspect, size, align, max_frames, circle=circle, cover_frame=cover_frame
+    )
     print(f"[源图] {src.name}  尺寸={orig_size[0]}x{orig_size[1]}  帧数={count}  总时长={sum(durations)}ms")
     if len(out_frames) < count:
         print(f"  -> 抽帧后保留 {len(out_frames)} 帧")
@@ -162,9 +192,11 @@ def main() -> int:
     ap.add_argument("--method", type=int, default=4, help="WebP 压缩等级 0-6（默认 4）")
     ap.add_argument("--max-frames", type=int, default=0, help="最大保留帧数，0 为不抽帧")
     ap.add_argument("--max-kb", type=int, default=4800, help="体积上限 KB（默认 4800 < 5MB）")
+    ap.add_argument("--circle", action="store_true", help="圆形透明裁切（将四角裁为透明，防部分客户端露出四个白角）")
+    ap.add_argument("--cover-frame", type=int, default=0, help="将指定帧（1-based，如 15）以 16ms 插入到第 0 帧，优化评论区静态展示")
     args = ap.parse_args()
-    if not 0 <= args.size <= 16383 or args.max_frames < 0 or args.max_kb <= 0:
-        ap.error("尺寸范围为 0–16383，帧数必须非负，体积上限必须大于零")
+    if not 0 <= args.size <= 16383 or args.max_frames < 0 or args.max_kb <= 0 or args.cover_frame < 0:
+        ap.error("尺寸范围为 0–16383，帧数与封面帧序号必须非负，体积上限必须大于零")
     if not 0 <= args.align <= 100 or not 1 <= args.quality <= 100 or not 0 <= args.method <= 6:
         ap.error("align 范围为 0–100，quality 范围为 1–100，method 范围为 0–6")
 
@@ -190,8 +222,11 @@ def main() -> int:
     status = 0
     for src, dst in jobs:
         try:
-            code = convert_one(src, dst, args.size, args.align, args.quality, args.method,
-                               args.max_frames, args.max_kb, None if args.no_square else args.aspect)
+            code = convert_one(
+                src, dst, args.size, args.align, args.quality, args.method,
+                args.max_frames, args.max_kb, None if args.no_square else args.aspect,
+                circle=args.circle, cover_frame=args.cover_frame,
+            )
         except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
             sys.stderr.write(f"{src.name}: {exc}\n")
             code = 2
