@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+pylibs/
+.DS_Store
+Thumbs.db
+*.zip
+!dist/*.user.js
