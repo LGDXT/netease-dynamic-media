@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         网易云动态头像 & 歌单封面助手
 // @namespace    https://github.com/LGDXT/netease-dynamic-media
-// @version      1.0.0
-// @description  在网易云音乐网页版一键设置动态头像与批量更换歌单动态封面（内置 GIF 1:1 动画 WebP 浏览器转码、跳过 op 直传 NOS 与字节级验帧）。源自 yuan-dev39/netease-dynamic-avatar 思路扩展改写。
+// @version      1.1.0
+// @description  在网易云音乐网页版（支持电脑端与手机浏览器桌面模式）一键设置动态头像与批量更换歌单动态封面（内置 GIF 1:1 动画 WebP 浏览器转码、iOS GIF 原图直传降级、跳过 op 直传 NOS 与字节级验帧）。
 // @author       LGDXT (based on yuan-dev39 / 羽瀕川二八卜)
 // @license      MIT
 // @match        https://music.163.com/*
+// @match        https://y.music.163.com/*
 // @run-at       document-idle
 // @grant        none
 // @homepageURL  https://github.com/LGDXT/netease-dynamic-media
@@ -15,33 +16,34 @@
 // ==/UserScript==
 
 // ============================================================
-// 网易云音乐 · 动态头像 & 歌单动态封面助手 (Core Engine & UI)
+// 网易云音乐 · 动态头像 & 歌单动态封面助手 (Core Engine & UI) v1.1.0
 //
 // 原型致谢:
 //   核心绕过思路源自 yuan-dev39 (bilibili: 羽瀕川二八卜) 的开源项目:
 //   https://github.com/yuan-dev39/netease-dynamic-avatar (MIT License)
 //
-// 本改写版包含:
+// 本改写版特性:
 //   1. 动态头像替换 (/api/user/avatar/upload/v1) + 三尺寸字节验帧 + 风控 key 自动扫描兜底
 //   2. 歌单动态封面批量替换 (/api/playlist/cover/update) + 自建歌单列表 + 会话内一键回退原封面
 //   3. 纯浏览器端 GIF/动图 -> 1:1 动画 WebP 转码器 (WebCodecs ImageDecoder + Canvas + 纯 JS RIFF/WEBP 封装)
-//      无需本地安装 Python / Pillow，直接选任意比例 GIF 或大图即可自动裁切压制并上传
-//   4. 修复 LBS 返回 http:// 导致的 HTTPS Mixed Content 拦截、18 位 docId 精度丢失，并内置 /weapi 自动降级
+//   4. 手机浏览器完整适配 (v1.1.0):
+//      - 识别无 viewport 桌面版网页在手机上的 980px 虚拟视口并自动按屏幕比例放大触控面板
+//      - 拦截 y.music.163.com/m 移动 H5 跳转页，提供开启「桌面版网站」与单机手机号登录引导
+//      - 实测检测 iOS Safari / WebKit 的 WebP 编码能力，自动降级为 1:1 GIF 原字节直传 + 文件 App 提示
+//   5. 修复 LBS http:// Mixed Content 拦截、18 位 docId 精度丢失，内置 /weapi 自动降级
 // ============================================================
 (() => {
   'use strict';
 
-  // 仅在顶层 music.163.com 框架挂载，避免 #g_iframe 内部重复注入
   if (window !== window.top && !window.__NCM_DYN_ALLOW_IFRAME__) return;
   if (!/\.163\.com$/i.test(location.hostname)) return;
 
-  // 若已挂载，直接展开面板
   if (window.NCMDynMedia && typeof window.NCMDynMedia.toggle === 'function') {
     window.NCMDynMedia.open();
     return;
   }
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const LAUNCHER_ID = 'ncm-dyn-media-launcher';
   const PANEL_ID = 'ncm-dyn-media-panel';
   const DEFAULT_RISK_KEY = 'bd5d2f973ef74cd2a61325a412ae54d9';
@@ -54,6 +56,100 @@
     '00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7';
 
   const log = (...a) => console.log('%c[网易云动态助手]', 'color:#e60026;font-weight:bold', ...a);
+
+  const isTouchPhoneDevice = () => {
+    const coarse =
+      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+      (navigator.maxTouchPoints && navigator.maxTouchPoints > 1);
+    const minScreen = Math.min(window.screen?.width || 9999, window.screen?.height || 9999);
+    return Boolean(coarse && minScreen <= 840);
+  };
+
+  // ============================================================
+  // 0. 移动端 H5 页 (y.music.163.com/m) 桌面模式切换引导卡
+  // ============================================================
+  const isMobileH5Page =
+    /^y\.music\.163\.com$/i.test(location.hostname) || /^\/m(\/|$)/i.test(location.pathname);
+
+  if (isMobileH5Page) {
+    document.getElementById(LAUNCHER_ID)?.remove();
+    document.getElementById(PANEL_ID)?.remove();
+
+    const pill = document.createElement('button');
+    pill.id = LAUNCHER_ID;
+    pill.type = 'button';
+    pill.style.cssText = [
+      'position:fixed',
+      'right:14px',
+      'bottom:80px',
+      'z-index:2147483645',
+      'padding:10px 15px',
+      'border-radius:999px',
+      'border:1px solid rgba(255,255,255,0.2)',
+      'background:linear-gradient(135deg,#e60026,#a30719)',
+      'color:#fff',
+      'font:600 13px/1.2 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif',
+      'box-shadow:0 8px 24px rgba(194,12,12,0.5)',
+      'cursor:pointer',
+    ].join(';');
+    pill.textContent = '动态头像/封面 · 需切桌面模式';
+
+    const guide = document.createElement('div');
+    guide.id = PANEL_ID;
+    guide.style.cssText = [
+      'position:fixed',
+      'left:14px',
+      'right:14px',
+      'bottom:22px',
+      'z-index:2147483646',
+      'background:#1b1b21',
+      'color:#f2f2f6',
+      'border:1px solid #383846',
+      'border-radius:14px',
+      'padding:16px',
+      'box-shadow:0 18px 48px rgba(0,0,0,0.68)',
+      'font:13.5px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif',
+      'display:block',
+    ].join(';');
+    guide.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div style="font-weight:700;font-size:15px;color:#fff;">📱 手机端使用需开启「桌面版网站」</div>
+        <button id="ncm-h5-close" type="button" style="padding:3px 9px;border-radius:6px;border:1px solid #444;background:#2b2b34;color:#ccc;font-size:12px;">收起</button>
+      </div>
+      <div style="color:#c2c2ce;font-size:13px;">
+        当前位于网易云<b>移动 H5 页 (${location.hostname})</b>，该页面无网页登录框且缺少头像风控组件。请按以下 3 步操作：
+      </div>
+      <ol style="margin:8px 0 12px 18px;padding:0;color:#e4e4ec;font-size:13px;">
+        <li>打开当前浏览器菜单，勾选 <b>「桌面版网站 / 请求桌面网站 / 电脑模式」</b>（Safari 点地址栏左侧菜单 → 请求桌面网站）；</li>
+        <li>开启后点击下方按钮跳回桌面版 <code>music.163.com</code>；</li>
+        <li>点页面右上角「登录」→ 弹窗底部「选择其他登录模式 → 手机号登录」，无需扫码即可单机操作。</li>
+      </ol>
+      <a href="https://music.163.com/#/" style="display:block;text-align:center;padding:10px 14px;border-radius:9px;background:linear-gradient(135deg,#e60026,#b8081c);color:#fff;font-weight:700;text-decoration:none;font-size:14px;">
+        已开启桌面模式，前往 music.163.com ↗
+      </a>
+    `;
+
+    document.body.appendChild(pill);
+    document.body.appendChild(guide);
+    pill.style.display = 'none';
+
+    const openG = () => {
+      guide.style.display = 'block';
+      pill.style.display = 'none';
+    };
+    const closeG = () => {
+      guide.style.display = 'none';
+      pill.style.display = 'block';
+    };
+    pill.onclick = openG;
+    guide.querySelector('#ncm-h5-close').onclick = closeG;
+    window.addEventListener('ncm-dynamic-media-toggle', () => {
+      if (guide.style.display === 'none') openG();
+      else closeG();
+    });
+    window.NCMDynMedia = { version: VERSION, open: openG, close: closeG, toggle: openG };
+    return;
+  }
 
   const getW = () => {
     const f = document.querySelector('#g_iframe');
@@ -78,7 +174,6 @@
     const head4 = String.fromCharCode(u[0], u[1], u[2], u[3]);
     const head6 = head4 + String.fromCharCode(u[4], u[5]);
 
-    // WebP (RIFF....WEBP)
     if (head4 === 'RIFF' && String.fromCharCode(u[8], u[9], u[10], u[11]) === 'WEBP') {
       const dv = new DataView(buf);
       let i = 12;
@@ -112,7 +207,6 @@
       return { format: 'WEBP', animated: hasAnim && frames > 1, frames, width, height };
     }
 
-    // GIF (GIF87a / GIF89a)
     if (head6 === 'GIF87a' || head6 === 'GIF89a') {
       if (u.length < 13) return { format: 'GIF', animated: false, frames: 0, width: 0, height: 0 };
       const width = u[6] | (u[7] << 8);
@@ -149,7 +243,7 @@
   }
 
   // ============================================================
-  // 2. 纯浏览器端 GIF/动图 -> 1:1 动画 WebP 转码与 RIFF 容器封装器
+  // 2. 纯浏览器端 GIF/动图 -> 1:1 动画 WebP 转码与内核能力实测探测
   // ============================================================
   function writeFourCC(arr, offset, str) {
     for (let i = 0; i < 4; i++) arr[offset + i] = str.charCodeAt(i);
@@ -174,7 +268,7 @@
       String.fromCharCode(u[0], u[1], u[2], u[3]) !== 'RIFF' ||
       String.fromCharCode(u[8], u[9], u[10], u[11]) !== 'WEBP'
     ) {
-      throw new Error('Canvas 未输出合法的 WebP 帧（当前浏览器可能不支持 image/webp 编码）');
+      throw new Error('当前浏览器内核不支持 Canvas 编码输出 image/webp');
     }
 
     let i = 12;
@@ -186,7 +280,6 @@
       const id = String.fromCharCode(u[i], u[i + 1], u[i + 2], u[i + 3]);
       const sz = dv.getUint32(i + 4, true);
       const paddedTotal = 8 + sz + (sz & 1);
-      // 补齐末尾可能省略的偶数对齐字节 0x00
       const chunkBytes = new Uint8Array(paddedTotal);
       chunkBytes.set(u.subarray(i, Math.min(u.length, i + 8 + sz)), 0);
 
@@ -220,13 +313,12 @@
 
       writeFourCC(anmf, 0, 'ANMF');
       writeU32LE(anmf, 4, payloadSize);
-      writeU24LE(anmf, 8, 0); // Frame X = 0
-      writeU24LE(anmf, 11, 0); // Frame Y = 0
+      writeU24LE(anmf, 8, 0);
+      writeU24LE(anmf, 11, 0);
       writeU24LE(anmf, 14, width - 1);
       writeU24LE(anmf, 17, height - 1);
       const dur = Math.min(0xffffff, Math.max(20, Math.round(f.durationMs || 100)));
       writeU24LE(anmf, 20, dur);
-      // Bit 1 = 1 (DO_NOT_BLEND: 全画幅直接覆盖像素，防止透明帧叠影), Bit 0 = 0 (DISPOSE_NONE)
       anmf[23] = 0x02;
 
       let pos = 24;
@@ -240,7 +332,6 @@
       totalAnmfLen += anmf.length;
     }
 
-    // RIFF(12) + VP8X(18) + ANIM(14) + ANMF...
     const totalSize = 12 + 18 + 14 + totalAnmfLen;
     const out = new Uint8Array(totalSize);
 
@@ -248,17 +339,15 @@
     writeU32LE(out, 4, totalSize - 8);
     writeFourCC(out, 8, 'WEBP');
 
-    // VP8X chunk
     writeFourCC(out, 12, 'VP8X');
     writeU32LE(out, 16, 10);
-    out[20] = 0x02 | (anyAlpha ? 0x10 : 0x00); // Animation flag + optional Alpha flag
+    out[20] = 0x02 | (anyAlpha ? 0x10 : 0x00);
     out[21] = 0;
     out[22] = 0;
     out[23] = 0;
     writeU24LE(out, 24, width - 1);
     writeU24LE(out, 27, height - 1);
 
-    // ANIM chunk (BGRA=0, LoopCount=0 无限循环)
     writeFourCC(out, 30, 'ANIM');
     writeU32LE(out, 34, 6);
     out[38] = 0;
@@ -289,9 +378,37 @@
     });
   }
 
-  async function transcodeToSquareAnimatedWebp(srcBuf, srcInfo, opts, onProgress) {
+  // 实测探测当前浏览器是否同时支持 ImageDecoder 与 Canvas WebP 编码
+  // （iOS Safari 请求桌面网站时会伪装成 macOS UA，但实测 toBlob('image/webp') 会回退输出 PNG 魔数）
+  let _webpTranscodeCap = null;
+  async function canBrowserTranscodeWebp() {
+    if (_webpTranscodeCap !== null) return _webpTranscodeCap;
     if (typeof ImageDecoder !== 'function') {
-      throw new Error('当前浏览器不支持 WebCodecs ImageDecoder，请使用 Chrome 94+ / Edge 94+ 或先用 cli/make_animated_webp.py 转码');
+      _webpTranscodeCap = false;
+      return false;
+    }
+    try {
+      const c = document.createElement('canvas');
+      c.width = 2;
+      c.height = 2;
+      const buf = await canvasToWebpBuffer(c, 0.8);
+      const u = new Uint8Array(buf);
+      _webpTranscodeCap =
+        u.length >= 12 &&
+        String.fromCharCode(u[0], u[1], u[2], u[3]) === 'RIFF' &&
+        String.fromCharCode(u[8], u[9], u[10], u[11]) === 'WEBP';
+    } catch (_) {
+      _webpTranscodeCap = false;
+    }
+    return _webpTranscodeCap;
+  }
+
+  async function transcodeToSquareAnimatedWebp(srcBuf, srcInfo, opts, onProgress) {
+    const canTranscode = await canBrowserTranscodeWebp();
+    if (!canTranscode) {
+      throw new Error(
+        '当前浏览器内核（如 iOS Safari / WebKit）不支持在网页端编码 WebP：请选 ≤5MB 的 1:1 GIF/WebP 原图直传，或使用 Android / 电脑端浏览器'
+      );
     }
 
     const mime = srcInfo.format === 'GIF' ? 'image/gif' : 'image/webp';
@@ -299,7 +416,6 @@
     const baseSide = Math.min(srcInfo.width || 480, srcInfo.height || 480);
     const initialSize = opts.targetSize > 0 ? opts.targetSize : baseSide;
 
-    // 阶梯压缩档位：确保最终产物 < 4.85MB
     const attempts = [
       { size: initialSize, quality: 0.80, step: 1 },
       { size: initialSize, quality: 0.65, step: 1 },
@@ -333,7 +449,6 @@
             onProgress(`浏览器转码 1:1 动画 WebP: ${Math.min(i + 1, totalFrames)}/${totalFrames} 帧${tierLabel}...`);
           }
 
-          // 若抽帧 (step > 1)，仍按顺序解码或直取目标帧，并累加被跳过帧的时长以保持原倍速
           let accDurationUs = 0;
           let targetFrame = null;
           for (let sub = 0; sub < plan.step && i + sub < totalFrames; sub++) {
@@ -391,7 +506,9 @@
     log('选中文件检查:', file.name, info, `${(rawBuf.byteLength / 1024).toFixed(1)} KB`);
 
     if (info.format !== 'WEBP' && info.format !== 'GIF') {
-      throw new Error(`所选文件「${file.name}」是静态图片 (${info.format})，请选择 GIF 或动画 WebP`);
+      throw new Error(
+        `所选文件「${file.name}」是静态图片 (${info.format})。若在 iOS 上选 .webp，请从系统「文件」App 选取原文件，勿从系统相册选取`
+      );
     }
     if (!info.animated || info.frames <= 1) {
       throw new Error(`所选文件「${file.name}」仅包含 ${info.frames} 帧（静态图），上传后不会有动效`);
@@ -399,29 +516,44 @@
 
     const isSquare = info.width > 0 && info.width === info.height;
     const underLimit = rawBuf.byteLength <= MAX_BYTES;
+    const canTranscode = await canBrowserTranscodeWebp();
 
-    // 智能直传：已是 1:1 动画 WebP 且 <= 5MB 且未勾选强制重转码 -> 原字节零损秒传
-    if (!opts.forceTranscode && info.format === 'WEBP' && isSquare && underLimit) {
-      log('命中零损直传通道：已是 1:1 动画 WebP 且体积合规');
+    // 1. 已是 <=5MB 的 1:1 动画 WebP：直接原字节秒传（在 WebKit 上即便误勾强制重压也走直传免崩）
+    if (info.format === 'WEBP' && isSquare && underLimit && (!opts.forceTranscode || !canTranscode)) {
+      log('命中零损直传通道：1:1 动画 WebP 原字节直传');
       return {
         buffer: rawBuf,
         contentType: 'image/webp',
         info,
         transcoded: false,
+        modeNote: '原 WebP 零损直传',
       };
     }
 
-    // 若浏览器不支持 ImageDecoder，且原文件已是 <=5MB 的 1:1 GIF，可降级原字节直传 GIF
-    if (typeof ImageDecoder !== 'function' && info.format === 'GIF' && isSquare && underLimit && !opts.forceTranscode) {
+    // 2. iOS Safari / WebKit 等不支持网页编码 WebP 的内核：提供 GIF / 非正方形原字节直传降级
+    if (!canTranscode) {
+      if (!underLimit) {
+        throw new Error(
+          `文件体积 ${(rawBuf.byteLength / 1024 / 1024).toFixed(2)} MB 超过 5MB 上限，且当前浏览器内核（iOS/WebKit）不支持网页端压制 WebP，请先压缩至 ≤5MB 或使用 Android / 电脑端`
+        );
+      }
+      if (!isSquare) {
+        const ok = confirm(
+          `当前浏览器内核（如 iOS Safari）不支持在网页内做 1:1 裁切转码。\n所选动图尺寸为 ${info.width}×${info.height}（非 1:1 正方形），直接原图上传在客户端可能会被拉伸或裁边。\n\n是否仍以原文件字节直接上传？`
+        );
+        if (!ok) throw new Error('已取消非正方形原图上传');
+      }
+      log('WebKit 兼容降级：使用原文件字节直传 NOS', info.format);
       return {
         buffer: rawBuf,
-        contentType: 'image/gif',
+        contentType: info.format === 'GIF' ? 'image/gif' : 'image/webp',
         info,
         transcoded: false,
+        modeNote: `iOS/WebKit 原 ${info.format} 直传`,
       };
     }
 
-    // 其余情况（.gif、非 1:1 长方形动图、>5MB 超限动图、或强制重裁切）一律浏览器内转成 1:1 动画 WebP
+    // 3. Chromium / 支持 WebCodecs + WebP 编码的桌面与 Android 浏览器：自动裁切压制为 1:1 动画 WebP
     const outBuf = await transcodeToSquareAnimatedWebp(rawBuf, info, opts, onProgress);
     const outInfo = inspectImageBuffer(outBuf);
     return {
@@ -429,6 +561,7 @@
       contentType: 'image/webp',
       info: outInfo,
       transcoded: true,
+      modeNote: '已自动浏览器转码 1:1 WebP',
     };
   }
 
@@ -455,7 +588,6 @@
     json._raw = text;
     if (json && json.code === 200) return json;
 
-    // 自动回退 weapi 加密通道
     const asrsea = W.asrsea || window.asrsea;
     if (asrsea && apiPath.startsWith('/api/')) {
       const payload = { ...paramsObj, csrf_token: csrf };
@@ -507,7 +639,6 @@
     });
   }
 
-  // 获取风控 checkToken（若默认 key 轮换失效，自动扫描页面加载的网易云脚本提取新 key）
   async function acquireRiskCheckToken() {
     const first = await callWmTokenOnce(DEFAULT_RISK_KEY);
     if (first) return first;
@@ -559,7 +690,6 @@
     }
 
     const { bucket, objectKey, token } = alloc.result;
-    // 直接从原始 JSON 文本提取 18 位十进制 docId，规避 JS Number 精度丢失
     const rawMatch = alloc._raw && alloc._raw.match(/"docId"\s*:\s*"?(\d+)"?/);
     const docId = (rawMatch && rawMatch[1]) || String(objectKey).split('/').pop() || String(alloc.result.docId);
 
@@ -608,7 +738,6 @@
     return { cleanBase, results };
   }
 
-  // ---- 业务 A：设置动态头像 ----
   async function setDynamicAvatarFlow(file, transcodeOpts, onProgress) {
     const prepared = await prepareUploadPayload(file, transcodeOpts, onProgress);
     const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
@@ -616,7 +745,7 @@
     if (onProgress) onProgress('生成风控签名并绑定动态头像...');
     const checkToken = await acquireRiskCheckToken();
     if (!checkToken) {
-      throw new Error('未能从页面获取 WM.getToken 风控签名，请刷新网易云页面后再试');
+      throw new Error('未能从页面获取 WM.getToken 风控签名，请确认已开启「桌面版网站」并刷新页面后再试');
     }
 
     const res = await postNeteaseApi('/api/user/avatar/upload/v1', {
@@ -633,7 +762,6 @@
     return { docId, avatarUrl: verified.cleanBase, prepared, verified: verified.results };
   }
 
-  // ---- 业务 B：设置歌单动态封面 ----
   async function setDynamicPlaylistCoverFlow(playlistId, file, transcodeOpts, onProgress) {
     const prepared = await prepareUploadPayload(file, transcodeOpts, onProgress);
     const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
@@ -685,7 +813,6 @@
     return toHttps((detail && detail.playlist && detail.playlist.coverImgUrl) || res.url || '');
   }
 
-  // ---- 用户信息与歌单拉取 ----
   async function fetchCurrentUser() {
     const acc = await postNeteaseApi('/api/nuser/account/get', {});
     if (acc && acc.profile && acc.profile.userId) {
@@ -723,7 +850,8 @@
     return new Promise((resolve) => {
       const input = document.createElement('input');
       input.type = 'file';
-      input.accept = 'image/gif,image/webp,image/*';
+      // 显式附加 .webp,.gif 后缀，兼容 Android 部分文件选择器按扩展名过滤
+      input.accept = 'image/webp,image/gif,.webp,.gif,image/*';
       input.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0';
       input.onchange = () => {
         const f = input.files && input.files[0];
@@ -743,16 +871,14 @@
   }
 
   // ============================================================
-  // 4. UI 组件：右下角胶囊启动器 + 双标签页主面板
+  // 4. UI 组件：桌面 & 手机浏览器自适应胶囊启动器与双标签页主面板
   // ============================================================
   let currentUser = null;
   const backupCoverIds = new Map();
 
-  // 清理旧节点
   document.getElementById(LAUNCHER_ID)?.remove();
   document.getElementById(PANEL_ID)?.remove();
 
-  // 右下角常驻悬浮胶囊（高于网易云底部播放栏）
   const launcher = document.createElement('button');
   launcher.id = LAUNCHER_ID;
   launcher.type = 'button';
@@ -773,13 +899,10 @@
     'font:600 12.5px/1 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
     'box-shadow:0 8px 24px rgba(194,12,12,0.45)',
     'cursor:pointer',
-    'transition:transform .15s ease,opacity .15s ease',
+    'touch-action:manipulation',
   ].join(';');
   launcher.innerHTML = `<span style="width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 6px #fff;"></span><span>动态头像 / 歌单封面</span>`;
-  launcher.onmouseenter = () => (launcher.style.transform = 'translateY(-2px)');
-  launcher.onmouseleave = () => (launcher.style.transform = 'translateY(0)');
 
-  // 主面板
   const panel = document.createElement('div');
   panel.id = PANEL_ID;
   panel.style.cssText = [
@@ -787,6 +910,7 @@
     'top:18px',
     'right:18px',
     'width:480px',
+    'max-width:calc(100vw - 20px)',
     'max-height:86vh',
     'display:none',
     'flex-direction:column',
@@ -798,6 +922,7 @@
     'z-index:2147483646',
     'font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif',
     'overflow:hidden',
+    'touch-action:manipulation',
   ].join(';');
 
   panel.innerHTML = `
@@ -811,9 +936,14 @@
         <div id="ncm-dm-user" style="font-size:12px;color:#9c9ca8;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">正在检测登录态...</div>
       </div>
       <div style="display:flex;gap:6px;flex-shrink:0;">
-        <button id="ncm-dm-refresh" type="button" style="padding:4px 9px;border-radius:6px;border:1px solid #454552;background:#2d2d36;color:#ddd;cursor:pointer;font-size:12px;">刷新</button>
-        <button id="ncm-dm-hide" type="button" style="padding:4px 9px;border-radius:6px;border:1px solid #454552;background:#2d2d36;color:#ddd;cursor:pointer;font-size:12px;">收起 ✕</button>
+        <button id="ncm-dm-refresh" type="button" style="padding:5px 10px;border-radius:6px;border:1px solid #454552;background:#2d2d36;color:#ddd;cursor:pointer;font-size:12px;">刷新</button>
+        <button id="ncm-dm-hide" type="button" style="padding:5px 10px;border-radius:6px;border:1px solid #454552;background:#2d2d36;color:#ddd;cursor:pointer;font-size:12px;">收起 ✕</button>
       </div>
+    </div>
+
+    <!-- iOS / WebKit 内核实测兼容提示条（仅在不支持 WebP 编码的浏览器自动显现） -->
+    <div id="ncm-dm-webkit-tip" style="display:none;padding:8px 14px;background:#2d2416;border-bottom:1px solid #4a3a1e;color:#f5c76b;font-size:11.5px;line-height:1.45;">
+      📱 <b>iOS / WebKit 兼容模式已启用</b>：当前内核不支持在网页内编码 WebP。① 若传 <code>.webp</code> 请从系统<b>「文件」App</b> 选取（勿存系统相册）；② 也可直接选 ≤5MB 的 <code>1:1 .gif</code> 自动走原字节直传。
     </div>
 
     <!-- 顶部双 Tab 切换 -->
@@ -827,7 +957,7 @@
     </div>
 
     <!-- 共享动图裁切与转码参数栏 -->
-    <div style="padding:9px 15px;background:#18181d;border-bottom:1px solid #2b2b34;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;font-size:11.5px;color:#b4b4c0;">
+    <div id="ncm-dm-transcode-bar" style="padding:9px 15px;background:#18181d;border-bottom:1px solid #2b2b34;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;font-size:11.5px;color:#b4b4c0;">
       <label style="display:flex;align-items:center;gap:5px;">
         <span>长方形裁切位置:</span>
         <select id="ncm-dm-align" style="padding:2px 6px;border-radius:5px;border:1px solid #3c3c48;background:#24242c;color:#fff;font-size:11.5px;">
@@ -853,48 +983,48 @@
     </div>
 
     <!-- Tab 1: 动态头像 -->
-    <div id="ncm-dm-pane-avatar" style="padding:16px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:14px;">
-      <div style="display:flex;align-items:center;gap:16px;padding:12px 14px;background:#23232b;border:1px solid #31313c;border-radius:10px;">
+    <div id="ncm-dm-pane-avatar" style="padding:16px;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;flex:1;display:flex;flex-direction:column;gap:14px;">
+      <div style="display:flex;align-items:center;gap:14px;padding:12px 14px;background:#23232b;border:1px solid #31313c;border-radius:10px;flex-wrap:wrap;">
         <div style="display:flex;gap:10px;align-items:center;flex-shrink:0;">
           <div style="text-align:center;">
-            <img id="ncm-dm-av-circle" src="" style="width:68px;height:68px;border-radius:50%;object-fit:cover;background:#141418;border:2px solid #444452;display:block;" />
-            <div style="font-size:10.5px;color:#8d8d99;margin-top:3px;">圆形展示预览</div>
+            <img id="ncm-dm-av-circle" src="" style="width:66px;height:66px;border-radius:50%;object-fit:cover;background:#141418;border:2px solid #444452;display:block;" />
+            <div style="font-size:10.5px;color:#8d8d99;margin-top:3px;">圆形预览</div>
           </div>
           <div style="text-align:center;">
-            <img id="ncm-dm-av-square" src="" style="width:68px;height:68px;border-radius:8px;object-fit:cover;background:#141418;border:1px solid #383844;display:block;" />
+            <img id="ncm-dm-av-square" src="" style="width:66px;height:66px;border-radius:8px;object-fit:cover;background:#141418;border:1px solid #383844;display:block;" />
             <div style="font-size:10.5px;color:#8d8d99;margin-top:3px;">1:1 原图</div>
           </div>
         </div>
-        <div style="flex:1;min-width:0;">
+        <div style="flex:1;min-width:170px;">
           <div style="font-weight:600;color:#fff;font-size:13.5px;">当前账号头像</div>
-          <div style="font-size:11.5px;color:#9898a6;margin-top:3px;">支持直接选 <b>.gif</b> 或 <b>.webp</b> 动图（自动 1:1 裁切转码并跳过 op 压制）。</div>
-          <div style="margin-top:7px;display:flex;gap:8px;flex-wrap:wrap;">
-            <a id="ncm-dm-av-backup" href="#" target="_blank" style="font-size:11.5px;color:#63b3ed;text-decoration:none;">查看/备份当前原图 ↗</a>
-            <button id="ncm-dm-av-check" type="button" style="padding:1px 7px;border-radius:4px;border:1px solid #444452;background:#2d2d36;color:#ccc;cursor:pointer;font-size:11px;">检测当前头像帧数</button>
+          <div style="font-size:11.5px;color:#9898a6;margin-top:3px;">支持直接选 <b>.gif</b> 或 <b>.webp</b> 动图，跳过 op 裁切保留全部动画帧。</div>
+          <div style="margin-top:7px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <a id="ncm-dm-av-backup" href="#" target="_blank" style="font-size:11.5px;color:#63b3ed;text-decoration:none;">查看/备份原图 ↗</a>
+            <button id="ncm-dm-av-check" type="button" style="padding:2px 8px;border-radius:4px;border:1px solid #444452;background:#2d2d36;color:#ccc;cursor:pointer;font-size:11px;">检测当前帧数</button>
           </div>
         </div>
       </div>
 
-      <button id="ncm-dm-av-upload" type="button" style="padding:11px 16px;border-radius:9px;border:none;background:linear-gradient(135deg,#e60026,#b8081c);color:#fff;font-weight:700;font-size:13.5px;cursor:pointer;box-shadow:0 6px 18px rgba(230,0,38,0.3);">
+      <button id="ncm-dm-av-upload" type="button" style="padding:12px 16px;border-radius:9px;border:none;background:linear-gradient(135deg,#e60026,#b8081c);color:#fff;font-weight:700;font-size:13.5px;cursor:pointer;box-shadow:0 6px 18px rgba(230,0,38,0.3);">
         选择 GIF / 动画 WebP 并设为动态头像
       </button>
 
       <div id="ncm-dm-av-status" style="padding:10px 12px;border-radius:8px;background:#151519;border:1px solid #2b2b34;font-size:12px;color:#9c9ca8;word-break:break-all;">
-        就绪：等待选择动图（上限 5MB，超出自动压制）
+        就绪：等待选择动图（上限 5MB）
       </div>
 
       <div style="font-size:11.5px;color:#858592;line-height:1.55;">
-        • <b>生效提示</b>：显示「✅ 三尺寸字节校验全部通过」后，网页端刷新个人主页即可看到动效；手机 App 与 PC 客户端有头像本地缓存，需<b>彻底退出重开客户端</b>后生效。
+        • <b>生效提示</b>：显示「✅ 三尺寸字节校验全部通过」后，网页端刷新个人主页即可看到动效；手机 App 与 PC 客户端有本地缓存，需<b>彻底退出重开客户端</b>后生效。
       </div>
     </div>
 
     <!-- Tab 2: 歌单动态封面 -->
     <div id="ncm-dm-pane-playlist" style="display:none;flex-direction:column;flex:1;min-height:0;">
       <div style="padding:10px 14px;background:#202026;border-bottom:1px solid #2e2e38;display:flex;gap:8px;align-items:center;">
-        <input id="ncm-dm-pl-input" placeholder="也可直接输入歌单 ID 或粘贴歌单链接..." style="flex:1;padding:6px 10px;border-radius:6px;border:1px solid #3c3c48;background:#141418;color:#fff;font-size:12px;outline:none;" />
-        <button id="ncm-dm-pl-manual" type="button" style="padding:6px 11px;border-radius:6px;border:none;background:#c20c0c;color:#fff;font-weight:600;cursor:pointer;font-size:12px;white-space:nowrap;">指定歌单换封面</button>
+        <input id="ncm-dm-pl-input" placeholder="也可直接输入歌单 ID 或粘贴歌单链接..." style="flex:1;min-width:0;padding:7px 10px;border-radius:6px;border:1px solid #3c3c48;background:#141418;color:#fff;font-size:12px;outline:none;" />
+        <button id="ncm-dm-pl-manual" type="button" style="padding:7px 11px;border-radius:6px;border:none;background:#c20c0c;color:#fff;font-weight:600;cursor:pointer;font-size:12px;white-space:nowrap;">指定歌单换封面</button>
       </div>
-      <div id="ncm-dm-pl-list" style="padding:10px 14px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;">
+      <div id="ncm-dm-pl-list" style="padding:10px 14px;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;flex:1;display:flex;flex-direction:column;gap:8px;">
         <div style="padding:20px;text-align:center;color:#8e8e98;">正在加载自建歌单...</div>
       </div>
     </div>
@@ -903,7 +1033,69 @@
   document.body.appendChild(launcher);
   document.body.appendChild(panel);
 
-  // ---- 参数读取 ----
+  // ---- 移动端视口智能缩放适配（解决 music.163.com 无 viewport 标签在手机桌面模式下被缩到 980px 导致面板过小的问题） ----
+  function applyResponsiveLayout() {
+    const vw = window.innerWidth || document.documentElement.clientWidth || 980;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const touchPhone = isTouchPhoneDevice();
+
+    if (touchPhone && vw > 560) {
+      // 手机浏览器「桌面版网站」常见 980px 虚拟视口：按视口比例等比放大使面板铺满手机屏幕宽度
+      const z = Math.min(1.95, Math.max(1.35, Math.floor(((vw - 28) / 480) * 100) / 100));
+      panel.style.zoom = String(z);
+      panel.style.width = '480px';
+      panel.style.left = 'auto';
+      panel.style.right = Math.round(12 / z) + 'px';
+      panel.style.top = Math.round(14 / z) + 'px';
+      panel.style.maxWidth = 'none';
+      panel.style.maxHeight = Math.floor((vh * 0.86) / z) + 'px';
+
+      launcher.style.zoom = String(Math.min(1.85, z));
+      launcher.style.right = '12px';
+      launcher.style.bottom = '64px';
+    } else if (vw <= 560) {
+      // 窄视口手机模式
+      panel.style.zoom = '1';
+      panel.style.left = '10px';
+      panel.style.right = '10px';
+      panel.style.top = '10px';
+      panel.style.width = 'auto';
+      panel.style.maxWidth = 'none';
+      panel.style.maxHeight = Math.floor(vh * 0.88) + 'px';
+
+      launcher.style.zoom = '1';
+      launcher.style.right = '14px';
+      launcher.style.bottom = '72px';
+    } else {
+      // 常规电脑桌面视口
+      panel.style.zoom = '1';
+      panel.style.left = 'auto';
+      panel.style.right = '18px';
+      panel.style.top = '18px';
+      panel.style.width = '480px';
+      panel.style.maxWidth = 'calc(100vw - 24px)';
+      panel.style.maxHeight = '86vh';
+
+      launcher.style.zoom = '1';
+      launcher.style.right = '18px';
+      launcher.style.bottom = '76px';
+    }
+  }
+
+  applyResponsiveLayout();
+  window.addEventListener('resize', applyResponsiveLayout);
+  window.addEventListener('orientationchange', () => setTimeout(applyResponsiveLayout, 150));
+
+  // 检测内核 WebP 编码能力，在 iOS / WebKit 上自动展示提示并禁用无效转码控件
+  canBrowserTranscodeWebp().then((supported) => {
+    if (!supported) {
+      const tip = panel.querySelector('#ncm-dm-webkit-tip');
+      const bar = panel.querySelector('#ncm-dm-transcode-bar');
+      if (tip) tip.style.display = 'block';
+      if (bar) bar.style.display = 'none';
+    }
+  });
+
   function getTranscodeOptions(scene) {
     const alignPercent = parseInt(panel.querySelector('#ncm-dm-align').value, 10) || 50;
     const rawSize = panel.querySelector('#ncm-dm-size').value;
@@ -986,14 +1178,14 @@
       const summary = res.verified.map((r) => `${r.label}:${r.frames}帧`).join(' / ');
       const allAnim = res.verified.every((r) => r.animated);
       const kb = (res.verified[0].byteLength / 1024).toFixed(1);
-      const transTag = res.prepared.transcoded ? '（已自动浏览器转码 1:1 WebP）' : '（原文件零损直传）';
+      const modeTag = res.prepared.modeNote ? `（${res.prepared.modeNote}）` : '';
 
       if (allAnim) {
         avStatus.style.color = '#3ecf8e';
-        avStatus.textContent = `✅ 动态头像生效！三尺寸字节校验全部通过 [${summary}]，体积 ${kb} KB ${transTag}`;
+        avStatus.textContent = `✅ 动态头像生效！三尺寸字节校验全部通过 [${summary}]，体积 ${kb} KB ${modeTag}`;
       } else {
         avStatus.style.color = '#f0b429';
-        avStatus.textContent = `⚠️ 已提交但部分尺寸帧数异常 [${summary}]，建议勾选上方「强制重压」转为标准动画 WebP 再试`;
+        avStatus.textContent = `⚠️ 已提交但部分尺寸帧数异常 [${summary}]，建议使用动画 WebP 格式再试`;
       }
     } catch (err) {
       avStatus.style.color = '#ff6b6b';
@@ -1040,8 +1232,8 @@
         <div data-role="status" style="font-size:11.5px;color:#9c9ca8;margin-top:3px;word-break:break-all;">就绪</div>
       </div>
       <div style="display:flex;flex-direction:column;gap:5px;flex-shrink:0;">
-        <button data-role="replace" type="button" style="padding:5px 10px;border-radius:6px;border:none;background:#c20c0c;color:#fff;font-weight:600;cursor:pointer;font-size:12px;">换动态封面</button>
-        <button data-role="restore" type="button" style="display:none;padding:3px 8px;border-radius:5px;border:1px solid #484854;background:#2c2c34;color:#ccc;cursor:pointer;font-size:11px;">回退原封面</button>
+        <button data-role="replace" type="button" style="padding:6px 10px;border-radius:6px;border:none;background:#c20c0c;color:#fff;font-weight:600;cursor:pointer;font-size:12px;">换动态封面</button>
+        <button data-role="restore" type="button" style="display:none;padding:4px 8px;border-radius:5px;border:1px solid #484854;background:#2c2c34;color:#ccc;cursor:pointer;font-size:11px;">回退原封面</button>
       </div>
     `;
 
@@ -1072,13 +1264,13 @@
         const r0 = res.verified[0];
         const r1 = res.verified[1];
         const kb = (r0.byteLength / 1024).toFixed(1);
-        const transTag = res.prepared.transcoded ? ' [已自动转码 WebP]' : '';
+        const modeTag = res.prepared.modeNote ? ` [${res.prepared.modeNote}]` : '';
         if (r0.animated && r1.animated) {
           statusEl.style.color = '#3ecf8e';
-          statusEl.textContent = `✅ 动态生效！原图 ${r0.frames} 帧 / 200y200 缩略图 ${r1.frames} 帧 (${r0.format}, ${kb} KB)${transTag}`;
+          statusEl.textContent = `✅ 动态生效！原图 ${r0.frames} 帧 / 200y200 缩略图 ${r1.frames} 帧 (${r0.format}, ${kb} KB)${modeTag}`;
         } else {
           statusEl.style.color = '#f0b429';
-          statusEl.textContent = `⚠️ 原图 ${r0.frames} 帧 / 缩略图 ${r1.frames} 帧，建议勾选上方「强制重压」转为动画 WebP`;
+          statusEl.textContent = `⚠️ 原图 ${r0.frames} 帧 / 缩略图 ${r1.frames} 帧，建议改传动画 WebP`;
         }
       } catch (err) {
         statusEl.style.color = '#ff6b6b';
@@ -1137,7 +1329,6 @@
     card.querySelector('[data-role="replace"]').click();
   };
 
-  // ---- 数据加载与面板显隐控制 ----
   const userEl = panel.querySelector('#ncm-dm-user');
 
   async function refreshUserData() {
@@ -1148,8 +1339,9 @@
       currentUser = await fetchCurrentUser();
       if (!currentUser) {
         userEl.style.color = '#ff6b6b';
-        userEl.textContent = '未检测到登录状态，请先登录网页版网易云后点「刷新」';
-        plListEl.innerHTML = '<div style="padding:18px;text-align:center;color:#ff6b6b;">请先登录网易云音乐网页版</div>';
+        userEl.textContent = '未登录：请点网页右上角「登录」（手机可点底部其他模式→手机号登录）';
+        plListEl.innerHTML =
+          '<div style="padding:18px;text-align:center;color:#ff6b6b;">请先在网页登录网易云音乐（手机可点登录框底部「选择其他登录模式 → 手机号登录」），登录后点右上角「刷新」</div>';
         return;
       }
       userEl.style.color = '#9c9ca8';
@@ -1182,6 +1374,7 @@
 
   let loadedOnce = false;
   function openPanel() {
+    applyResponsiveLayout();
     panel.style.display = 'flex';
     launcher.style.display = 'none';
     if (!loadedOnce) {
@@ -1212,12 +1405,12 @@
     inspectImageBuffer,
     muxAnimatedWebp,
     extractSingleFrameWebpPayload,
+    canBrowserTranscodeWebp,
   };
 
-  // 若用户在页面早已加载完后通过 Console 手动粘贴执行，直接展开面板；扩展/油猴自动注入则保持右下角胶囊不打扰浏览
   if (document.readyState === 'complete' && typeof performance !== 'undefined' && performance.now() > 4500) {
     openPanel();
   }
 
-  log(`v${VERSION} 已挂载（点击右下角「动态头像 / 歌单封面」或扩展图标打开面板）`);
+  log(`v${VERSION} 已挂载`);
 })();

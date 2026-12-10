@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """从同一份 extension/ 源码构建两种可分发产物：
-1. dist/netease-dynamic-media.user.js                —— Tampermonkey / Violentmonkey / ScriptCat 油猴单文件脚本（亦支持 F12 Console 直接粘贴）
-2. dist/netease-dynamic-media-extension-v<ver>.zip   —— Chrome / Edge Manifest V3 开发者模式开箱即用扩展包
+1. dist/netease-dynamic-media.user.js                —— Tampermonkey / Violentmonkey / ScriptCat / Stay / Via 油猴单文件脚本
+2. dist/netease-dynamic-media-extension-v<ver>.zip   —— Chrome / Edge / 狐猴 / Kiwi Manifest V3 扩展包
 """
 
 import json
@@ -16,10 +16,11 @@ USERSCRIPT_HEADER_TPL = """// ==UserScript==
 // @name         网易云动态头像 & 歌单封面助手
 // @namespace    https://github.com/LGDXT/netease-dynamic-media
 // @version      {version}
-// @description  在网易云音乐网页版一键设置动态头像与批量更换歌单动态封面（内置 GIF 1:1 动画 WebP 浏览器转码、跳过 op 直传 NOS 与字节级验帧）。源自 yuan-dev39/netease-dynamic-avatar 思路扩展改写。
+// @description  在网易云音乐网页版（支持电脑端与手机浏览器桌面模式）一键设置动态头像与批量更换歌单动态封面（内置 GIF 1:1 动画 WebP 浏览器转码、iOS GIF 原图直传降级、跳过 op 直传 NOS 与字节级验帧）。
 // @author       LGDXT (based on yuan-dev39 / 羽瀕川二八卜)
 // @license      MIT
 // @match        https://music.163.com/*
+// @match        https://y.music.163.com/*
 // @run-at       document-idle
 // @grant        none
 // @homepageURL  https://github.com/LGDXT/netease-dynamic-media
@@ -44,7 +45,10 @@ def main() -> None:
     userscript_path.write_text(header + core_js, encoding="utf-8")
     print(f"[OK] Userscript: {userscript_path} ({userscript_path.stat().st_size} bytes)")
 
-    # 2. 构建 Chrome/Edge MV3 扩展压缩包（解压即加载目录）
+    # 2. 构建 Chrome/Edge MV3 扩展压缩包（清理旧版本 zip，仅保留当前版本）
+    for old_zip in DIST_DIR.glob("netease-dynamic-media-extension-v*.zip"):
+        old_zip.unlink()
+
     zip_path = DIST_DIR / f"netease-dynamic-media-extension-v{version}.zip"
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file in sorted(EXT_DIR.rglob("*")):
