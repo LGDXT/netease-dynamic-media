@@ -17,6 +17,33 @@ from scripts import build
 
 
 class DistributionTests(unittest.TestCase):
+    def test_locked_userscript_rolls_back_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dist = Path(temp)
+            version = json.loads((build.EXT_DIR / "manifest.json").read_text(encoding="utf8"))["version"]
+            archive = dist / f"netease-dynamic-media-extension-v{version}.zip"
+            script = dist / "netease-dynamic-media.user.js"
+            script.write_bytes(b"previous script")
+            replace = Path.replace
+
+            def locked_script(source, target):
+                if target == script:
+                    raise PermissionError("userscript locked")
+                return replace(source, target)
+
+            for had_archive in (False, True):
+                with self.subTest(had_archive=had_archive), patch.object(build, "DIST_DIR", dist), \
+                        patch.object(Path, "replace", locked_script):
+                    if had_archive:
+                        archive.write_bytes(b"previous zip")
+                    with self.assertRaisesRegex(PermissionError, "userscript locked"):
+                        build.main()
+                    self.assertEqual(script.read_bytes(), b"previous script")
+                    self.assertEqual(archive.exists(), had_archive)
+                    if had_archive:
+                        self.assertEqual(archive.read_bytes(), b"previous zip")
+                    self.assertFalse(list(dist.glob(".build-*")))
+
     def test_packaged_files_and_failed_rebuild(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -35,12 +62,14 @@ class DistributionTests(unittest.TestCase):
                     self.assertIsNone(zf.testzip())
                     names = [name.split("/", 1)[1] for name in zf.namelist()]
                     self.assertIn("LICENSE", names)
+                    self.assertIn("gifenc.js", names)
                     self.assertNotIn("editor-backup.tmp", names)
                     for name in names:
                         if name != "LICENSE":
                             self.assertEqual(zf.read(f"netease-dynamic-media-extension/{name}"), (ext / name).read_bytes())
                 original_script, original_zip = script.read_bytes(), archive.read_bytes()
                 self.assertIn(b"Copyright (c) 2026 yuan-dev39", original_script)
+                self.assertIn((ext / "gifenc.js").read_text(encoding="utf8"), script.read_text(encoding="utf8"))
                 self.assertTrue(script.read_text(encoding="utf8").endswith((ext / "core.js").read_text(encoding="utf8")))
                 (ext / "icons" / "icon48.png").unlink()
                 with self.assertRaises(FileNotFoundError):

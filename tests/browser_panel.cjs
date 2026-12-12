@@ -1,9 +1,10 @@
 // Run against the built userscript. All HTTP responses come from local fixtures.
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const gif = Buffer.from(require('./media_fixtures.cjs').gif, 'base64');
 const { chromium } = require('playwright');
 
-const script = path.join(__dirname, '../dist/netease-dynamic-media.user.js');
+const script = path.join(__dirname, process.env.TEST_SOURCE ? '../extension/core.js' : '../dist/netease-dynamic-media.user.js');
 const origin = 'https://music.163.com';
 const original = 'https://p1.music.126.net/original.png';
 const cover = 'https://p1.music.126.net/cover.png';
@@ -14,6 +15,10 @@ async function main() {
   try {
     const context = await browser.newContext({ serviceWorkers: 'block' });
     let loggedIn = true;
+    let accountId = 7;
+    let holdUpload;
+    let holdDetail;
+    let staleDetail = false;
     let failThumbnail = false;
     let updated = false;
     const writes = [];
@@ -30,10 +35,13 @@ async function main() {
         return route.fulfill({ status: failThumbnail && url.searchParams.get('param') === '200y200' ? 503 : 200, contentType: 'image/png', body: png });
       }
       if (url.hostname === 'wanproxy.127.net') return json({ upload: [] });
-      if (url.hostname === 'nosup-hz1.127.net') return json({ code: 200 });
+      if (url.hostname === 'nosup-hz1.127.net') {
+        if (holdUpload) await holdUpload;
+        return json({ code: 200 });
+      }
       const api = url.pathname;
-      if (api === '/api/nuser/account/get') return json({ code: 200, profile: loggedIn ? { userId: 7, nickname: '本地测试' } : null });
-      if (api === '/api/v1/user/detail/7') return json({ code: 200, profile: { avatarUrl: original, backgroundUrl: cover } });
+      if (api === '/api/nuser/account/get') return json({ code: 200, profile: loggedIn ? { userId: accountId, nickname: '本地测试' } : null });
+      if (api === '/api/v1/user/detail/' + accountId) return json({ code: 200, profile: { avatarUrl: original, backgroundUrl: cover } });
       if (api === '/api/user/playlist') {
         const second = form.get('offset') !== '0';
         return json({ code: 200, more: !second, playlist: [
@@ -43,10 +51,19 @@ async function main() {
       if (api === '/api/content/my/created/voicelist') return json({ code: 200, data: [{ voiceListId: 8, voiceListName: '本地合集', coverUrl: original }] });
       if (api === '/api/voice/workbench/voices/by/voicelist') {
         const start = Number(form.get('offset'));
+        if (start && writes.at(-1)?.form.get('voiceList') === '51') {
+          return json({ code: 200, data: { total: 51, list: [
+            { voiceId: 51, coverUrl: 'https://p1.music.126.net/episode/234567890123456789.jpg' },
+          ] } });
+        }
         return json({ code: 200, data: { total: 51, list: Array.from({ length: start ? 1 : 50 }, (_, i) => ({ voiceId: start + i + 1 })) } });
       }
       if (api === '/api/nos/token/alloc') return json({ code: 200, result: { bucket: 'yyimgs', objectKey: 'fixture', token: 'offline', docId: '234567890123456789' } });
-      if (api === '/api/v6/playlist/detail') return json({ code: 200, playlist: { coverImgUrl: updated ? cover : original } });
+      if (api === '/api/v6/playlist/detail') {
+        if (holdDetail) await holdDetail;
+        if (staleDetail) return json({ code: 200, playlist: { coverImgId_str: oldCover, coverImgUrl: original } });
+        return json({ code: 200, playlist: { coverImgUrl: updated ? cover : original } });
+      }
       if (api === '/api/voice/workbench/voicelist/detail') return json({ code: 200, data: { coverUrl: cover } });
       if (['/api/user/avatar/upload/v1', '/api/playlist/cover/update', '/api/user/background/upload/v1', '/api/content/voicelist/cover/upload', '/api/voice/workbench/voice/update/cover'].includes(api)) {
         writes.push({ api, form });
@@ -63,15 +80,23 @@ async function main() {
     await page.evaluate(() => { window.WM = { getToken: (_, done) => done('local-fixture') }; });
     await page.addScriptTag({ path: script });
     const el = id => page.locator('#ncm-dm-' + id);
-    const tab = key => page.locator('[data-tab="' + key + '"]').click();
-    async function submit(button, status, expected) {
+    const tab = async key => {
+      if (await el('back').isVisible()) await el('back').click();
+      await page.locator('[data-tab="' + key + '"]').click();
+    };
+    async function choosePicture(button, animated = false) {
       const chooser = page.waitForEvent('filechooser');
       await button.click();
-      await (await chooser).setFiles({ name: 'fixture.png', mimeType: 'image/png', buffer: png });
+      await (await chooser).setFiles(animated ? { name:'sample.gif', mimeType:'image/gif', buffer:gif } :
+        { name: 'fixture.png', mimeType: 'image/png', buffer: png });
+    }
+    async function submit(button, status, expected) {
+      await choosePicture(button);
       await status.filter({ hasText: expected }).waitFor();
     }
     await page.locator('#ncm-dyn-media-launcher').click();
     await el('user').filter({ hasText: '本地测试' }).waitFor();
+    await tab('avatar');
     await el('av-check').click();
     await el('av-status').filter({ hasText: '静态图' }).waitFor();
     assert.equal(await el('av-backup').getAttribute('href'), original);
@@ -88,6 +113,22 @@ async function main() {
     await row.locator('[data-role="status"]').filter({ hasText: '已恢复' }).waitFor();
     assert.equal(writes.at(-1).form.get('coverImgId'), oldCover);
     failThumbnail = false;
+    // Refresh between binding and verification. The new row must own the pending operation.
+    let releaseDetail;
+    staleDetail = true;
+    holdDetail = new Promise(resolve => { releaseDetail = resolve; });
+    const checking = page.waitForRequest(req => new URL(req.url()).pathname === '/api/v6/playlist/detail');
+    await choosePicture(row.locator('[data-role="replace"]'));
+    await checking;
+    await page.evaluate(() => window.NCMDynMedia.reload());
+    assert.ok(await row.locator('[data-role="replace"]').isDisabled());
+    releaseDetail();
+    await row.locator('[data-role="status"]').filter({ hasText: '详情尚未同步' }).waitFor();
+    assert.ok(await row.locator('[data-role="restore"]').isVisible());
+    staleDetail = false;
+    await row.locator('[data-role="restore"]').click();
+    await row.locator('[data-role="status"]').filter({ hasText: '已恢复' }).waitFor();
+    assert.equal(writes.at(-1).form.get('coverImgId'), oldCover);
     await el('pl-input').fill(origin + '/#/song?id=99');
     const warning = page.waitForEvent('dialog').then(async dialog => {
       assert.match(dialog.message(), /歌单链接/);
@@ -123,7 +164,78 @@ async function main() {
     assert.equal(writes.at(-1).form.get('total'), 'true');
     await role('all').uncheck();
     assert.equal(await role('vlist').locator('input:checked').count(), 2);
+    await role('templates').click();
+    assert.equal(await page.locator('[data-s="lines"]').inputValue(), '单集 1\n单集 51');
+    const results = page.locator('[data-s="results"] article:visible');
+    const accept = (expected, confirm = true) => page.waitForEvent('dialog').then(async dialog => {
+      const message = dialog.message();
+      if (confirm) await dialog.accept();
+      else await dialog.dismiss();
+      assert.match(message, expected);
+    });
+    await choosePicture(page.locator('[data-s="pick"]'), true);
+    await page.locator('[data-s="run"]').click();
+    const target = results.nth(1);
+    const before = writes.length;
+    const cancel = accept(/本地合集.*单集 51/, false);
+    await target.locator('[data-upload]').click();
+    await cancel;
+    assert.equal(writes.length, before);
+    accountId = 8;
+    const switched = accept(/本地合集.*单集 51/);
+    await target.locator('[data-upload]').click();
+    await switched;
+    await target.getByText(/账号已变化/).waitFor();
+    assert.equal(writes.length, before);
+    accountId = 7;
+    const prompt = accept(/本地合集.*单集 51/);
+    await target.locator('[data-upload]').click();
+    await prompt;
+    await target.getByText(/已提交单集 51，原图 1 帧.*200y200 1 帧/).waitFor();
+    assert.equal(writes.at(-1).form.get('voiceList'), '51');
+    assert.equal(writes.at(-1).form.get('total'), 'false');
+    assert.equal(writes.at(-1).form.get('radioId'), '8');
+    await tab('podcast');
+    await role('all').check();
+    await role('templates').click();
+    assert.equal((await page.locator('[data-s="lines"]').inputValue()).split('\n').length, 51);
+    await page.locator('[data-s="lines"]').fill('改过的标题');
+    await page.locator('[data-s="run"]').click();
+    await results.last().getByText(/改过的标题/).waitFor();
+    assert.ok(await results.last().locator('[data-upload]').isHidden());
 
+    // Confirm exactly one imported episode can receive an original animation.
+    await tab('podcast');
+    await role('all').uncheck();
+    await role('vlist').locator('input[value="51"]').uncheck();
+    await role('templates').click();
+    const originalUpload = accept(/单集 1）/);
+    await choosePicture(page.locator('[data-s="original"]'), true);
+    await originalUpload;
+    await results.last().getByText(/已提交单集 1，尚未核实新封面/).waitFor();
+    assert.equal(writes.at(-1).form.get('voiceList'), '1');
+
+    // A different login, with and without a panel refresh, must stop the pending write.
+    await tab('background');
+    const countBeforeSwitch = writes.length;
+    for (const refresh of [false, true]) {
+      let releaseUpload;
+      holdUpload = new Promise(resolve => { releaseUpload = resolve; });
+      const uploading = page.waitForRequest(req => new URL(req.url()).hostname === 'nosup-hz1.127.net');
+      await choosePicture(el('bg-upload'));
+      await uploading;
+      accountId = 8;
+      if (refresh) await page.evaluate(() => window.NCMDynMedia.reload());
+      releaseUpload();
+      await page.waitForFunction(() => !document.querySelector('#ncm-dm-bg-upload').disabled);
+      assert.equal(writes.length, countBeforeSwitch);
+      if (refresh) assert.match(await el('bg-status').innerText(), /就绪/);
+      else assert.match(await el('bg-status').innerText(), /账号已变化/);
+      if (refresh) assert.equal(await page.locator('[data-s="lines"]').inputValue(), '');
+      accountId = 7;
+      await page.evaluate(() => window.NCMDynMedia.reload());
+    }
+    await page.evaluate(() => { window.GUser = { userId: 7, nickname: '旧缓存' }; });
     loggedIn = false;
     await el('refresh').click();
     await el('user').filter({ hasText: '未登录' }).waitFor();

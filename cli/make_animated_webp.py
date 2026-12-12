@@ -71,7 +71,9 @@ def load_frames(path: Path, aspect, size, align, max_frames, circle: bool = Fals
         count = n - first
         if cover_frame > count:
             raise ValueError(f"--cover-frame {cover_frame} 超出动画总帧数 {count}")
-        keep = min(max_frames or count, count)
+        # 帧数上限包含封面。单帧导出时直接取用户选定的那一帧。
+        insert_cover = cover_frame > 1 and max_frames != 1
+        keep = min(max_frames - int(insert_cover), count) if max_frames else count
         # 只保留抽中的缩放帧。跳过的帧仍须解码以合成后续画面并累计时长。
         elapsed = 0.0
         cover_img = None
@@ -92,9 +94,12 @@ def load_frames(path: Path, aspect, size, align, max_frames, circle: bool = Fals
             next_elapsed = elapsed + im.info.get("duration", 100)
             durations[-1] += round(next_elapsed) - round(elapsed)
             elapsed = next_elapsed
-        if cover_img is not None and len(frames) > 1:
-            frames.insert(0, cover_img)
-            durations.insert(0, 16)
+        if cover_img is not None:
+            if insert_cover:
+                frames.insert(0, cover_img)
+                durations.insert(0, 16)
+            else:
+                frames[0] = cover_img
         return im.size, count, frames, durations, loop
 
 
@@ -131,9 +136,11 @@ def convert_one(
     orig_size, count, out_frames, durations, loop = load_frames(
         src, aspect, size, align, max_frames, circle=circle, cover_frame=cover_frame
     )
-    print(f"[源图] {src.name}  尺寸={orig_size[0]}x{orig_size[1]}  帧数={count}  总时长={sum(durations)}ms")
-    if len(out_frames) < count:
-        print(f"  -> 抽帧后保留 {len(out_frames)} 帧")
+    first_source = 1 if cover_frame > 1 and len(out_frames) > 1 else 0
+    source_ms = sum(durations[first_source:])
+    print(f"[源图] {src.name}  尺寸={orig_size[0]}x{orig_size[1]}  帧数={count}  总时长={source_ms}ms")
+    if len(out_frames) - first_source < count:
+        print(f"  -> 抽帧后保留 {len(out_frames) - first_source} 帧原画面")
 
     qualities = [quality] + [q for q in (78, 70, 62, 54) if q < quality]
     kb = 0.0
@@ -190,7 +197,7 @@ def main() -> int:
     ap.add_argument("--align", type=int, default=50, help="长方形裁切位置百分比 0-100（默认 50 居中，25 偏上防切头）")
     ap.add_argument("--quality", type=int, default=80, help="起始 WebP 质量 1-100（默认 80）")
     ap.add_argument("--method", type=int, default=4, help="WebP 压缩等级 0-6（默认 4）")
-    ap.add_argument("--max-frames", type=int, default=0, help="最大保留帧数，0 为不抽帧")
+    ap.add_argument("--max-frames", type=int, default=0, help="输出总帧数上限（含封面），0 不抽帧，1 仅导出所选封面或首帧")
     ap.add_argument("--max-kb", type=int, default=4800, help="体积上限 KB（默认 4800 < 5MB）")
     ap.add_argument("--circle", action="store_true", help="圆形透明裁切（将四角裁为透明，防部分客户端露出四个白角）")
     ap.add_argument("--cover-frame", type=int, default=0, help="将指定帧（1-based，如 15）以 16ms 插入到第 0 帧，优化评论区静态展示")

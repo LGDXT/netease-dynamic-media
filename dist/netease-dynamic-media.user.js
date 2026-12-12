@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         网易云动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面）
 // @namespace    https://github.com/LGDXT/netease-dynamic-media
-// @version      1.2.2
-// @description  在网易云音乐网页版（支持电脑端与手机浏览器桌面模式）一键设置动态头像、歌单与播客（合集/单集）动态封面、个人主页动态背景图；内置 GIF / APNG / 透明底 PNG 浏览器端转码、跳过 op 直传 NOS 与字节级验帧。
+// @version      1.3.1
+// @description  在网易云音乐网页版设置动态头像、歌单与播客封面、主页背景。可制作单集封面、上传动态配图，确认后发布笔记或随作品分享卡片。
 // @author       LGDXT (based on yuan-dev39 / 羽瀕川二八卜)
 // @license      MIT
 // @match        https://music.163.com/*
@@ -38,8 +38,859 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+/* gifenc 1.0.3 · https://github.com/mattdesl/gifenc · dist/gifenc.js (CommonJS wrapper for browsers)
+The MIT License (MIT)
+Copyright (c) 2017 Matt DesLauriers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+*/
+var NcmDynamicGifEncoder = (() => {
+const exports = {};
+var __defProp = Object.defineProperty;
+var __markAsModule = (target) => __defProp(target, "__esModule", {value: true});
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {get: all[name], enumerable: true});
+};
+
+// src/index.js
+__markAsModule(exports);
+__export(exports, {
+  GIFEncoder: () => GIFEncoder,
+  applyPalette: () => applyPalette,
+  default: () => src_default,
+  nearestColor: () => nearestColor,
+  nearestColorIndex: () => nearestColorIndex,
+  nearestColorIndexWithDistance: () => nearestColorIndexWithDistance,
+  prequantize: () => prequantize,
+  quantize: () => quantize,
+  snapColorsToPalette: () => snapColorsToPalette
+});
+
+// src/constants.js
+var constants_default = {
+  signature: "GIF",
+  version: "89a",
+  trailer: 59,
+  extensionIntroducer: 33,
+  applicationExtensionLabel: 255,
+  graphicControlExtensionLabel: 249,
+  imageSeparator: 44,
+  signatureSize: 3,
+  versionSize: 3,
+  globalColorTableFlagMask: 128,
+  colorResolutionMask: 112,
+  sortFlagMask: 8,
+  globalColorTableSizeMask: 7,
+  applicationIdentifierSize: 8,
+  applicationAuthCodeSize: 3,
+  disposalMethodMask: 28,
+  userInputFlagMask: 2,
+  transparentColorFlagMask: 1,
+  localColorTableFlagMask: 128,
+  interlaceFlagMask: 64,
+  idSortFlagMask: 32,
+  localColorTableSizeMask: 7
+};
+
+// src/stream.js
+function createStream(initialCapacity = 256) {
+  let cursor = 0;
+  let contents = new Uint8Array(initialCapacity);
+  return {
+    get buffer() {
+      return contents.buffer;
+    },
+    reset() {
+      cursor = 0;
+    },
+    bytesView() {
+      return contents.subarray(0, cursor);
+    },
+    bytes() {
+      return contents.slice(0, cursor);
+    },
+    writeByte(byte) {
+      expand(cursor + 1);
+      contents[cursor] = byte;
+      cursor++;
+    },
+    writeBytes(data, offset = 0, byteLength = data.length) {
+      expand(cursor + byteLength);
+      for (let i = 0; i < byteLength; i++) {
+        contents[cursor++] = data[i + offset];
+      }
+    },
+    writeBytesView(data, offset = 0, byteLength = data.byteLength) {
+      expand(cursor + byteLength);
+      contents.set(data.subarray(offset, offset + byteLength), cursor);
+      cursor += byteLength;
+    }
+  };
+  function expand(newCapacity) {
+    var prevCapacity = contents.length;
+    if (prevCapacity >= newCapacity)
+      return;
+    var CAPACITY_DOUBLING_MAX = 1024 * 1024;
+    newCapacity = Math.max(newCapacity, prevCapacity * (prevCapacity < CAPACITY_DOUBLING_MAX ? 2 : 1.125) >>> 0);
+    if (prevCapacity != 0)
+      newCapacity = Math.max(newCapacity, 256);
+    const oldContents = contents;
+    contents = new Uint8Array(newCapacity);
+    if (cursor > 0)
+      contents.set(oldContents.subarray(0, cursor), 0);
+  }
+}
+
+// src/lzwEncode.js
+var BITS = 12;
+var DEFAULT_HSIZE = 5003;
+var MASKS = [
+  0,
+  1,
+  3,
+  7,
+  15,
+  31,
+  63,
+  127,
+  255,
+  511,
+  1023,
+  2047,
+  4095,
+  8191,
+  16383,
+  32767,
+  65535
+];
+function lzwEncode(width, height, pixels, colorDepth, outStream = createStream(512), accum = new Uint8Array(256), htab = new Int32Array(DEFAULT_HSIZE), codetab = new Int32Array(DEFAULT_HSIZE)) {
+  const hsize = htab.length;
+  const initCodeSize = Math.max(2, colorDepth);
+  accum.fill(0);
+  codetab.fill(0);
+  htab.fill(-1);
+  let cur_accum = 0;
+  let cur_bits = 0;
+  const init_bits = initCodeSize + 1;
+  const g_init_bits = init_bits;
+  let clear_flg = false;
+  let n_bits = g_init_bits;
+  let maxcode = (1 << n_bits) - 1;
+  const ClearCode = 1 << init_bits - 1;
+  const EOFCode = ClearCode + 1;
+  let free_ent = ClearCode + 2;
+  let a_count = 0;
+  let ent = pixels[0];
+  let hshift = 0;
+  for (let fcode = hsize; fcode < 65536; fcode *= 2) {
+    ++hshift;
+  }
+  hshift = 8 - hshift;
+  outStream.writeByte(initCodeSize);
+  output(ClearCode);
+  const length = pixels.length;
+  for (let idx = 1; idx < length; idx++) {
+    next_block: {
+      const c = pixels[idx];
+      const fcode = (c << BITS) + ent;
+      let i = c << hshift ^ ent;
+      if (htab[i] === fcode) {
+        ent = codetab[i];
+        break next_block;
+      }
+      const disp = i === 0 ? 1 : hsize - i;
+      while (htab[i] >= 0) {
+        i -= disp;
+        if (i < 0)
+          i += hsize;
+        if (htab[i] === fcode) {
+          ent = codetab[i];
+          break next_block;
+        }
+      }
+      output(ent);
+      ent = c;
+      if (free_ent < 1 << BITS) {
+        codetab[i] = free_ent++;
+        htab[i] = fcode;
+      } else {
+        htab.fill(-1);
+        free_ent = ClearCode + 2;
+        clear_flg = true;
+        output(ClearCode);
+      }
+    }
+  }
+  output(ent);
+  output(EOFCode);
+  outStream.writeByte(0);
+  return outStream.bytesView();
+  function output(code) {
+    cur_accum &= MASKS[cur_bits];
+    if (cur_bits > 0)
+      cur_accum |= code << cur_bits;
+    else
+      cur_accum = code;
+    cur_bits += n_bits;
+    while (cur_bits >= 8) {
+      accum[a_count++] = cur_accum & 255;
+      if (a_count >= 254) {
+        outStream.writeByte(a_count);
+        outStream.writeBytesView(accum, 0, a_count);
+        a_count = 0;
+      }
+      cur_accum >>= 8;
+      cur_bits -= 8;
+    }
+    if (free_ent > maxcode || clear_flg) {
+      if (clear_flg) {
+        n_bits = g_init_bits;
+        maxcode = (1 << n_bits) - 1;
+        clear_flg = false;
+      } else {
+        ++n_bits;
+        maxcode = n_bits === BITS ? 1 << n_bits : (1 << n_bits) - 1;
+      }
+    }
+    if (code == EOFCode) {
+      while (cur_bits > 0) {
+        accum[a_count++] = cur_accum & 255;
+        if (a_count >= 254) {
+          outStream.writeByte(a_count);
+          outStream.writeBytesView(accum, 0, a_count);
+          a_count = 0;
+        }
+        cur_accum >>= 8;
+        cur_bits -= 8;
+      }
+      if (a_count > 0) {
+        outStream.writeByte(a_count);
+        outStream.writeBytesView(accum, 0, a_count);
+        a_count = 0;
+      }
+    }
+  }
+}
+var lzwEncode_default = lzwEncode;
+
+// src/rgb-packing.js
+function rgb888_to_rgb565(r, g, b) {
+  return r << 8 & 63488 | g << 2 & 992 | b >> 3;
+}
+function rgba8888_to_rgba4444(r, g, b, a) {
+  return r >> 4 | g & 240 | (b & 240) << 4 | (a & 240) << 8;
+}
+function rgb888_to_rgb444(r, g, b) {
+  return r >> 4 << 8 | g & 240 | b >> 4;
+}
+
+// src/pnnquant2.js
+function clamp(value, min, max) {
+  return value < min ? min : value > max ? max : value;
+}
+function sqr(value) {
+  return value * value;
+}
+function find_nn(bins, idx, hasAlpha) {
+  var nn = 0;
+  var err = 1e100;
+  const bin1 = bins[idx];
+  const n1 = bin1.cnt;
+  const wa = bin1.ac;
+  const wr = bin1.rc;
+  const wg = bin1.gc;
+  const wb = bin1.bc;
+  for (var i = bin1.fw; i != 0; i = bins[i].fw) {
+    const bin = bins[i];
+    const n2 = bin.cnt;
+    const nerr2 = n1 * n2 / (n1 + n2);
+    if (nerr2 >= err)
+      continue;
+    var nerr = 0;
+    if (hasAlpha) {
+      nerr += nerr2 * sqr(bin.ac - wa);
+      if (nerr >= err)
+        continue;
+    }
+    nerr += nerr2 * sqr(bin.rc - wr);
+    if (nerr >= err)
+      continue;
+    nerr += nerr2 * sqr(bin.gc - wg);
+    if (nerr >= err)
+      continue;
+    nerr += nerr2 * sqr(bin.bc - wb);
+    if (nerr >= err)
+      continue;
+    err = nerr;
+    nn = i;
+  }
+  bin1.err = err;
+  bin1.nn = nn;
+}
+function create_bin() {
+  return {
+    ac: 0,
+    rc: 0,
+    gc: 0,
+    bc: 0,
+    cnt: 0,
+    nn: 0,
+    fw: 0,
+    bk: 0,
+    tm: 0,
+    mtm: 0,
+    err: 0
+  };
+}
+function create_bin_list(data, format) {
+  const bincount = format === "rgb444" ? 4096 : 65536;
+  const bins = new Array(bincount);
+  const size = data.length;
+  if (format === "rgba4444") {
+    for (let i = 0; i < size; ++i) {
+      const color = data[i];
+      const a = color >> 24 & 255;
+      const b = color >> 16 & 255;
+      const g = color >> 8 & 255;
+      const r = color & 255;
+      const index = rgba8888_to_rgba4444(r, g, b, a);
+      let bin = index in bins ? bins[index] : bins[index] = create_bin();
+      bin.rc += r;
+      bin.gc += g;
+      bin.bc += b;
+      bin.ac += a;
+      bin.cnt++;
+    }
+  } else if (format === "rgb444") {
+    for (let i = 0; i < size; ++i) {
+      const color = data[i];
+      const b = color >> 16 & 255;
+      const g = color >> 8 & 255;
+      const r = color & 255;
+      const index = rgb888_to_rgb444(r, g, b);
+      let bin = index in bins ? bins[index] : bins[index] = create_bin();
+      bin.rc += r;
+      bin.gc += g;
+      bin.bc += b;
+      bin.cnt++;
+    }
+  } else {
+    for (let i = 0; i < size; ++i) {
+      const color = data[i];
+      const b = color >> 16 & 255;
+      const g = color >> 8 & 255;
+      const r = color & 255;
+      const index = rgb888_to_rgb565(r, g, b);
+      let bin = index in bins ? bins[index] : bins[index] = create_bin();
+      bin.rc += r;
+      bin.gc += g;
+      bin.bc += b;
+      bin.cnt++;
+    }
+  }
+  return bins;
+}
+function quantize(rgba, maxColors, opts = {}) {
+  const {
+    format = "rgb565",
+    clearAlpha = true,
+    clearAlphaColor = 0,
+    clearAlphaThreshold = 0,
+    oneBitAlpha = false
+  } = opts;
+  if (!rgba || !rgba.buffer) {
+    throw new Error("quantize() expected RGBA Uint8Array data");
+  }
+  if (!(rgba instanceof Uint8Array) && !(rgba instanceof Uint8ClampedArray)) {
+    throw new Error("quantize() expected RGBA Uint8Array data");
+  }
+  const data = new Uint32Array(rgba.buffer);
+  let useSqrt = opts.useSqrt !== false;
+  const hasAlpha = format === "rgba4444";
+  const bins = create_bin_list(data, format);
+  const bincount = bins.length;
+  const bincountMinusOne = bincount - 1;
+  const heap = new Uint32Array(bincount + 1);
+  var maxbins = 0;
+  for (var i = 0; i < bincount; ++i) {
+    const bin = bins[i];
+    if (bin != null) {
+      var d = 1 / bin.cnt;
+      if (hasAlpha)
+        bin.ac *= d;
+      bin.rc *= d;
+      bin.gc *= d;
+      bin.bc *= d;
+      bins[maxbins++] = bin;
+    }
+  }
+  if (sqr(maxColors) / maxbins < 0.022) {
+    useSqrt = false;
+  }
+  var i = 0;
+  for (; i < maxbins - 1; ++i) {
+    bins[i].fw = i + 1;
+    bins[i + 1].bk = i;
+    if (useSqrt)
+      bins[i].cnt = Math.sqrt(bins[i].cnt);
+  }
+  if (useSqrt)
+    bins[i].cnt = Math.sqrt(bins[i].cnt);
+  var h, l, l2;
+  for (i = 0; i < maxbins; ++i) {
+    find_nn(bins, i, false);
+    var err = bins[i].err;
+    for (l = ++heap[0]; l > 1; l = l2) {
+      l2 = l >> 1;
+      if (bins[h = heap[l2]].err <= err)
+        break;
+      heap[l] = h;
+    }
+    heap[l] = i;
+  }
+  var extbins = maxbins - maxColors;
+  for (i = 0; i < extbins; ) {
+    var tb;
+    for (; ; ) {
+      var b1 = heap[1];
+      tb = bins[b1];
+      if (tb.tm >= tb.mtm && bins[tb.nn].mtm <= tb.tm)
+        break;
+      if (tb.mtm == bincountMinusOne)
+        b1 = heap[1] = heap[heap[0]--];
+      else {
+        find_nn(bins, b1, false);
+        tb.tm = i;
+      }
+      var err = bins[b1].err;
+      for (l = 1; (l2 = l + l) <= heap[0]; l = l2) {
+        if (l2 < heap[0] && bins[heap[l2]].err > bins[heap[l2 + 1]].err)
+          l2++;
+        if (err <= bins[h = heap[l2]].err)
+          break;
+        heap[l] = h;
+      }
+      heap[l] = b1;
+    }
+    var nb = bins[tb.nn];
+    var n1 = tb.cnt;
+    var n2 = nb.cnt;
+    var d = 1 / (n1 + n2);
+    if (hasAlpha)
+      tb.ac = d * (n1 * tb.ac + n2 * nb.ac);
+    tb.rc = d * (n1 * tb.rc + n2 * nb.rc);
+    tb.gc = d * (n1 * tb.gc + n2 * nb.gc);
+    tb.bc = d * (n1 * tb.bc + n2 * nb.bc);
+    tb.cnt += nb.cnt;
+    tb.mtm = ++i;
+    bins[nb.bk].fw = nb.fw;
+    bins[nb.fw].bk = nb.bk;
+    nb.mtm = bincountMinusOne;
+  }
+  let palette = [];
+  var k = 0;
+  for (i = 0; ; ++k) {
+    let r = clamp(Math.round(bins[i].rc), 0, 255);
+    let g = clamp(Math.round(bins[i].gc), 0, 255);
+    let b = clamp(Math.round(bins[i].bc), 0, 255);
+    let a = 255;
+    if (hasAlpha) {
+      a = clamp(Math.round(bins[i].ac), 0, 255);
+      if (oneBitAlpha) {
+        const threshold = typeof oneBitAlpha === "number" ? oneBitAlpha : 127;
+        a = a <= threshold ? 0 : 255;
+      }
+      if (clearAlpha && a <= clearAlphaThreshold) {
+        r = g = b = clearAlphaColor;
+        a = 0;
+      }
+    }
+    const color = hasAlpha ? [r, g, b, a] : [r, g, b];
+    const exists = existsInPalette(palette, color);
+    if (!exists)
+      palette.push(color);
+    if ((i = bins[i].fw) == 0)
+      break;
+  }
+  return palette;
+}
+function existsInPalette(palette, color) {
+  for (let i = 0; i < palette.length; i++) {
+    const p = palette[i];
+    let matchesRGB = p[0] === color[0] && p[1] === color[1] && p[2] === color[2];
+    let matchesAlpha = p.length >= 4 && color.length >= 4 ? p[3] === color[3] : true;
+    if (matchesRGB && matchesAlpha)
+      return true;
+  }
+  return false;
+}
+
+// src/color.js
+function euclideanDistanceSquared(a, b) {
+  var sum = 0;
+  var n;
+  for (n = 0; n < a.length; n++) {
+    const dx = a[n] - b[n];
+    sum += dx * dx;
+  }
+  return sum;
+}
+
+// src/palettize.js
+function roundStep(byte, step) {
+  return step > 1 ? Math.round(byte / step) * step : byte;
+}
+function prequantize(rgba, {roundRGB = 5, roundAlpha = 10, oneBitAlpha = null} = {}) {
+  const data = new Uint32Array(rgba.buffer);
+  for (let i = 0; i < data.length; i++) {
+    const color = data[i];
+    let a = color >> 24 & 255;
+    let b = color >> 16 & 255;
+    let g = color >> 8 & 255;
+    let r = color & 255;
+    a = roundStep(a, roundAlpha);
+    if (oneBitAlpha) {
+      const threshold = typeof oneBitAlpha === "number" ? oneBitAlpha : 127;
+      a = a <= threshold ? 0 : 255;
+    }
+    r = roundStep(r, roundRGB);
+    g = roundStep(g, roundRGB);
+    b = roundStep(b, roundRGB);
+    data[i] = a << 24 | b << 16 | g << 8 | r << 0;
+  }
+}
+function applyPalette(rgba, palette, format = "rgb565") {
+  if (!rgba || !rgba.buffer) {
+    throw new Error("quantize() expected RGBA Uint8Array data");
+  }
+  if (!(rgba instanceof Uint8Array) && !(rgba instanceof Uint8ClampedArray)) {
+    throw new Error("quantize() expected RGBA Uint8Array data");
+  }
+  if (palette.length > 256) {
+    throw new Error("applyPalette() only works with 256 colors or less");
+  }
+  const data = new Uint32Array(rgba.buffer);
+  const length = data.length;
+  const bincount = format === "rgb444" ? 4096 : 65536;
+  const index = new Uint8Array(length);
+  const cache = new Array(bincount);
+  const hasAlpha = format === "rgba4444";
+  if (format === "rgba4444") {
+    for (let i = 0; i < length; i++) {
+      const color = data[i];
+      const a = color >> 24 & 255;
+      const b = color >> 16 & 255;
+      const g = color >> 8 & 255;
+      const r = color & 255;
+      const key = rgba8888_to_rgba4444(r, g, b, a);
+      const idx = key in cache ? cache[key] : cache[key] = nearestColorIndexRGBA(r, g, b, a, palette);
+      index[i] = idx;
+    }
+  } else {
+    const rgb888_to_key = format === "rgb444" ? rgb888_to_rgb444 : rgb888_to_rgb565;
+    for (let i = 0; i < length; i++) {
+      const color = data[i];
+      const b = color >> 16 & 255;
+      const g = color >> 8 & 255;
+      const r = color & 255;
+      const key = rgb888_to_key(r, g, b);
+      const idx = key in cache ? cache[key] : cache[key] = nearestColorIndexRGB(r, g, b, palette);
+      index[i] = idx;
+    }
+  }
+  return index;
+}
+function nearestColorIndexRGBA(r, g, b, a, palette) {
+  let k = 0;
+  let mindist = 1e100;
+  for (let i = 0; i < palette.length; i++) {
+    const px2 = palette[i];
+    const a2 = px2[3];
+    let curdist = sqr2(a2 - a);
+    if (curdist > mindist)
+      continue;
+    const r2 = px2[0];
+    curdist += sqr2(r2 - r);
+    if (curdist > mindist)
+      continue;
+    const g2 = px2[1];
+    curdist += sqr2(g2 - g);
+    if (curdist > mindist)
+      continue;
+    const b2 = px2[2];
+    curdist += sqr2(b2 - b);
+    if (curdist > mindist)
+      continue;
+    mindist = curdist;
+    k = i;
+  }
+  return k;
+}
+function nearestColorIndexRGB(r, g, b, palette) {
+  let k = 0;
+  let mindist = 1e100;
+  for (let i = 0; i < palette.length; i++) {
+    const px2 = palette[i];
+    const r2 = px2[0];
+    let curdist = sqr2(r2 - r);
+    if (curdist > mindist)
+      continue;
+    const g2 = px2[1];
+    curdist += sqr2(g2 - g);
+    if (curdist > mindist)
+      continue;
+    const b2 = px2[2];
+    curdist += sqr2(b2 - b);
+    if (curdist > mindist)
+      continue;
+    mindist = curdist;
+    k = i;
+  }
+  return k;
+}
+function snapColorsToPalette(palette, knownColors, threshold = 5) {
+  if (!palette.length || !knownColors.length)
+    return;
+  const paletteRGB = palette.map((p) => p.slice(0, 3));
+  const thresholdSq = threshold * threshold;
+  const dim = palette[0].length;
+  for (let i = 0; i < knownColors.length; i++) {
+    let color = knownColors[i];
+    if (color.length < dim) {
+      color = [color[0], color[1], color[2], 255];
+    } else if (color.length > dim) {
+      color = color.slice(0, 3);
+    } else {
+      color = color.slice();
+    }
+    const r = nearestColorIndexWithDistance(paletteRGB, color.slice(0, 3), euclideanDistanceSquared);
+    const idx = r[0];
+    const distanceSq = r[1];
+    if (distanceSq > 0 && distanceSq <= thresholdSq) {
+      palette[idx] = color;
+    }
+  }
+}
+function sqr2(a) {
+  return a * a;
+}
+function nearestColorIndex(colors, pixel, distanceFn = euclideanDistanceSquared) {
+  let minDist = Infinity;
+  let minDistIndex = -1;
+  for (let j = 0; j < colors.length; j++) {
+    const paletteColor = colors[j];
+    const dist = distanceFn(pixel, paletteColor);
+    if (dist < minDist) {
+      minDist = dist;
+      minDistIndex = j;
+    }
+  }
+  return minDistIndex;
+}
+function nearestColorIndexWithDistance(colors, pixel, distanceFn = euclideanDistanceSquared) {
+  let minDist = Infinity;
+  let minDistIndex = -1;
+  for (let j = 0; j < colors.length; j++) {
+    const paletteColor = colors[j];
+    const dist = distanceFn(pixel, paletteColor);
+    if (dist < minDist) {
+      minDist = dist;
+      minDistIndex = j;
+    }
+  }
+  return [minDistIndex, minDist];
+}
+function nearestColor(colors, pixel, distanceFn = euclideanDistanceSquared) {
+  return colors[nearestColorIndex(colors, pixel, distanceFn)];
+}
+
+// src/index.js
+function GIFEncoder(opt = {}) {
+  const {initialCapacity = 4096, auto = true} = opt;
+  const stream = createStream(initialCapacity);
+  const HSIZE = 5003;
+  const accum = new Uint8Array(256);
+  const htab = new Int32Array(HSIZE);
+  const codetab = new Int32Array(HSIZE);
+  let hasInit = false;
+  return {
+    reset() {
+      stream.reset();
+      hasInit = false;
+    },
+    finish() {
+      stream.writeByte(constants_default.trailer);
+    },
+    bytes() {
+      return stream.bytes();
+    },
+    bytesView() {
+      return stream.bytesView();
+    },
+    get buffer() {
+      return stream.buffer;
+    },
+    get stream() {
+      return stream;
+    },
+    writeHeader,
+    writeFrame(index, width, height, opts = {}) {
+      const {
+        transparent = false,
+        transparentIndex = 0,
+        delay = 0,
+        palette = null,
+        repeat = 0,
+        colorDepth = 8,
+        dispose = -1
+      } = opts;
+      let first = false;
+      if (auto) {
+        if (!hasInit) {
+          first = true;
+          writeHeader();
+          hasInit = true;
+        }
+      } else {
+        first = Boolean(opts.first);
+      }
+      width = Math.max(0, Math.floor(width));
+      height = Math.max(0, Math.floor(height));
+      if (first) {
+        if (!palette) {
+          throw new Error("First frame must include a { palette } option");
+        }
+        encodeLogicalScreenDescriptor(stream, width, height, palette, colorDepth);
+        encodeColorTable(stream, palette);
+        if (repeat >= 0) {
+          encodeNetscapeExt(stream, repeat);
+        }
+      }
+      const delayTime = Math.round(delay / 10);
+      encodeGraphicControlExt(stream, dispose, delayTime, transparent, transparentIndex);
+      const useLocalColorTable = Boolean(palette) && !first;
+      encodeImageDescriptor(stream, width, height, useLocalColorTable ? palette : null);
+      if (useLocalColorTable)
+        encodeColorTable(stream, palette);
+      encodePixels(stream, index, width, height, colorDepth, accum, htab, codetab);
+    }
+  };
+  function writeHeader() {
+    writeUTFBytes(stream, "GIF89a");
+  }
+}
+function encodeGraphicControlExt(stream, dispose, delay, transparent, transparentIndex) {
+  stream.writeByte(33);
+  stream.writeByte(249);
+  stream.writeByte(4);
+  if (transparentIndex < 0) {
+    transparentIndex = 0;
+    transparent = false;
+  }
+  var transp, disp;
+  if (!transparent) {
+    transp = 0;
+    disp = 0;
+  } else {
+    transp = 1;
+    disp = 2;
+  }
+  if (dispose >= 0) {
+    disp = dispose & 7;
+  }
+  disp <<= 2;
+  const userInput = 0;
+  stream.writeByte(0 | disp | userInput | transp);
+  writeUInt16(stream, delay);
+  stream.writeByte(transparentIndex || 0);
+  stream.writeByte(0);
+}
+function encodeLogicalScreenDescriptor(stream, width, height, palette, colorDepth = 8) {
+  const globalColorTableFlag = 1;
+  const sortFlag = 0;
+  const globalColorTableSize = colorTableSize(palette.length) - 1;
+  const fields = globalColorTableFlag << 7 | colorDepth - 1 << 4 | sortFlag << 3 | globalColorTableSize;
+  const backgroundColorIndex = 0;
+  const pixelAspectRatio = 0;
+  writeUInt16(stream, width);
+  writeUInt16(stream, height);
+  stream.writeBytes([fields, backgroundColorIndex, pixelAspectRatio]);
+}
+function encodeNetscapeExt(stream, repeat) {
+  stream.writeByte(33);
+  stream.writeByte(255);
+  stream.writeByte(11);
+  writeUTFBytes(stream, "NETSCAPE2.0");
+  stream.writeByte(3);
+  stream.writeByte(1);
+  writeUInt16(stream, repeat);
+  stream.writeByte(0);
+}
+function encodeColorTable(stream, palette) {
+  const colorTableLength = 1 << colorTableSize(palette.length);
+  for (let i = 0; i < colorTableLength; i++) {
+    let color = [0, 0, 0];
+    if (i < palette.length) {
+      color = palette[i];
+    }
+    stream.writeByte(color[0]);
+    stream.writeByte(color[1]);
+    stream.writeByte(color[2]);
+  }
+}
+function encodeImageDescriptor(stream, width, height, localPalette) {
+  stream.writeByte(44);
+  writeUInt16(stream, 0);
+  writeUInt16(stream, 0);
+  writeUInt16(stream, width);
+  writeUInt16(stream, height);
+  if (localPalette) {
+    const interlace = 0;
+    const sorted = 0;
+    const palSize = colorTableSize(localPalette.length) - 1;
+    stream.writeByte(128 | interlace | sorted | 0 | palSize);
+  } else {
+    stream.writeByte(0);
+  }
+}
+function encodePixels(stream, index, width, height, colorDepth = 8, accum, htab, codetab) {
+  lzwEncode_default(width, height, index, colorDepth, stream, accum, htab, codetab);
+}
+function writeUInt16(stream, short) {
+  stream.writeByte(short & 255);
+  stream.writeByte(short >> 8 & 255);
+}
+function writeUTFBytes(stream, text) {
+  for (var i = 0; i < text.length; i++) {
+    stream.writeByte(text.charCodeAt(i));
+  }
+}
+function colorTableSize(length) {
+  return Math.max(Math.ceil(Math.log2(length)), 1);
+}
+var src_default = GIFEncoder;
+return exports;
+})();
+
 // ============================================================
-// 网易云音乐 · 动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面）v1.2.2
+// 网易云音乐 · 动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面 / 动态分享）v1.3.1
 //
 // 原型致谢:
 //   核心绕过思路源自 yuan-dev39 (bilibili: 羽瀕川二八卜) 的开源项目:
@@ -71,7 +922,7 @@
     return;
   }
 
-  const VERSION = '1.2.2';
+  const VERSION = '1.3.1';
   const LAUNCHER_ID = 'ncm-dyn-media-launcher';
   const PANEL_ID = 'ncm-dyn-media-panel';
   const DEFAULT_RISK_KEY = 'bd5d2f973ef74cd2a61325a412ae54d9';
@@ -603,7 +1454,7 @@
     return _webpTranscodeCap;
   }
 
-  async function transcodeToAnimatedWebp(srcBuf, srcInfo, opts, onProgress, allowOriginal) {
+  async function transcodeToAnimatedWebp(srcBuf, srcInfo, opts, onProgress, allowOriginal, template) {
     const canTranscode = await canBrowserTranscodeWebp();
     if (!canTranscode) {
       throw new Error(
@@ -613,7 +1464,7 @@
 
     const mime = decoderMimeOf(srcInfo.format);
     const geo = computeGeometry(srcInfo.width, srcInfo.height, opts);
-    const sceneLabel = opts.geometry === 'square' ? '1:1' : '原比例';
+    const sceneLabel = template ? template.label : opts.geometry === 'square' ? '1:1' : '原比例';
     const circleMask = Boolean(opts.circleMask);
     const coverIdx =
       Number.isInteger(opts.insertCoverFrameIndex) && opts.insertCoverFrameIndex > 0
@@ -634,8 +1485,8 @@
     for (let aIdx = 0; aIdx < attempts.length; aIdx++) {
       const plan = attempts[aIdx];
       if (plan.mergeShortFrames && allowOriginal) return srcBuf;
-      const outW = Math.max(1, Math.round(geo.outW * plan.scale));
-      const outH = Math.max(1, Math.round(geo.outH * plan.scale));
+      const outW = Math.max(1, Math.round((template?.width || geo.outW) * plan.scale));
+      const outH = Math.max(1, Math.round((template?.height || geo.outH) * plan.scale));
       const decoder = new ImageDecoder({ data: srcBuf, type: mime, preferAnimation: true });
       const encodedFrames = [];
       let encodedBytes = 44; // RIFF + VP8X + ANIM
@@ -690,7 +1541,8 @@
               continue;
             }
             previousMerged = false;
-            drawFrameWithMask(ctx, image, geo, outW, outH, circleMask);
+            if (template) template.draw(ctx, image, i / totalFrames);
+            else drawFrameWithMask(ctx, image, geo, outW, outH, circleMask);
           } finally {
             image.close();
           }
@@ -706,7 +1558,7 @@
 
       lastBytes = encodedBytes;
       if (encodedBytes > MAX_BYTES) continue;
-      const output = muxAnimatedWebp(encodedFrames, outW, outH, repetitions);
+      const output = muxAnimatedWebp(encodedFrames, outW, outH, template ? Infinity : repetitions);
       log(
         `转码完成 [档位 ${aIdx + 1}]: ${outW}x${outH}, ${encodedFrames.length} 帧, ${(output.byteLength / 1024).toFixed(1)} KB`
       );
@@ -798,7 +1650,7 @@
 
     // ---------- A. 静态图（含透明底 PNG / 透明 WebP） ----------
     if (!animated) {
-      if (!info.hasAlpha && !needCircleMask) {
+      if (!info.hasAlpha) {
         const ok = confirm(
           `检测到「${file.name}」是普通不透明静态图（既无动效也无透明底）。\n上传后头像 / 封面 / 背景不会产生动画，确定仍要上传吗？`
         );
@@ -839,6 +1691,9 @@
 
     // ---------- C. iOS Safari / WebKit 等不支持网页编码 WebP 的内核：原字节直传降级 ----------
     if (!(await canBrowserTranscodeWebp()) || !(await ImageDecoder.isTypeSupported(decoderMimeOf(info.format)))) {
+      if (needCircleMask || hasCustomCover) {
+        throw new Error('当前浏览器无法为这种动图裁切圆形或插入首帧。请更换浏览器，或关闭头像处理选项后重新选图');
+      }
       if (!underLimit) {
         throw new Error(
           `文件体积 ${(rawBuf.byteLength / 1024 / 1024).toFixed(2)} MB 超过 5MB 上限，且当前浏览器内核（如 iOS/WebKit）不支持网页端压制动画 WebP，请先压缩至 ≤5MB 或使用 Android / 电脑端`
@@ -884,22 +1739,26 @@
     };
   }
 
-  // 静态透明图上传后，回读 CDN 校验是否仍保留透明格式（未被压成 JPEG）
+  // 容器标记能验证透明通道，无法证明每个像素的实际透明度。
   function alphaVerifyNote(prepared, results) {
-    if (!prepared.staticAlpha) return null;
+    if (!prepared.staticAlpha && !prepared.info?.hasAlpha) return null;
     if (!results.length) return '⚠️ 已提交，未取得可校验的图片';
-    const kept = results.every((r) => (r.format === 'PNG' || r.format === 'WEBP') && r.hasAlpha);
+    const missing = results.filter((r) => !r.hasAlpha);
+    if (missing.length) {
+      return `⚠️ 已提交，${missing.map((r) => `${r.label} (${r.format})`).join('、')} 未检出透明通道`;
+    }
+    if (prepared.info?.animated) return null;
     const formats = results.map((r) => r.format).join('/');
     const labels = results.map((r) => r.label).join('、');
-    if (kept) return `✅ ${labels} 均检测到透明通道或透明标记 (${formats})`;
-    const missing = results.filter((r) => !r.hasAlpha || !['PNG', 'WEBP'].includes(r.format));
-    return `⚠️ 已提交，${missing.map((r) => `${r.label} (${r.format})`).join('、')} 未检出透明通道`;
+    return `✅ ${labels} 均检测到透明通道或透明标记 (${formats})`;
   }
 
   // ============================================================
   // 3. 网易云 API 请求、NOS 直传（跳过 /upload/img/op）与风控获取
   // ============================================================
   async function postNeteaseApi(apiPath, paramsObj) {
+    const owner = currentUser;
+    const request = refreshRequest;
     const W = getW();
     const csrf = getCsrf();
     const qUrl = csrf ? `${apiPath}?csrf_token=${encodeURIComponent(csrf)}` : apiPath;
@@ -908,9 +1767,18 @@
     for (const [k, v] of Object.entries(paramsObj)) form.set(k, String(v));
     if (csrf) form.set('csrf_token', csrf);
 
+    // 发布不能走“明文失败再发加密请求”的重试逻辑，响应丢失时可能发出两条动态。
+    const asrsea = W.asrsea || window.asrsea;
+    const publish = apiPath === '/api/share/friends/resource';
+    if (publish && asrsea) {
+      const response = await sendWeapi();
+      if (!response.ok) throw new Error('发布结果未知');
+      return response.json();
+    }
     const r = await W.fetch(qUrl, {
       method: 'POST',
       credentials: 'include',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
     });
@@ -920,21 +1788,20 @@
       json = JSON.parse(text);
       if (json && typeof json === 'object') json._raw = text;
     } catch (_) {}
+    if (publish) {
+      if (!r.ok || !json) throw new Error('发布结果未知');
+      return json;
+    }
     if (json && json.code === 200) return json;
-
-    const asrsea = W.asrsea || window.asrsea;
     if (asrsea && apiPath.startsWith('/api/')) {
-      const payload = { ...paramsObj, csrf_token: csrf };
-      const enc = asrsea(JSON.stringify(payload), WEAPI_PUBKEY, WEAPI_MODULUS, WEAPI_NONCE);
-      const weapiUrl =
-        apiPath.replace(/^\/api\//, '/weapi/') + (csrf ? `?csrf_token=${encodeURIComponent(csrf)}` : '');
-      const wForm = new URLSearchParams({ params: enc.encText, encSecKey: enc.encSecKey });
-      const wr = await W.fetch(weapiUrl, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: wForm.toString(),
-      });
+      if (owner !== currentUser || request !== refreshRequest || getCsrf() !== csrf) {
+        throw new Error('登录状态已变化或面板已刷新，已停止重试');
+      }
+      if (/\/(upload|update|alloc)(\/|$)/.test(apiPath)) {
+        if (!json || !r.ok) throw new Error('提交结果未知，请刷新核对，未自动重试');
+        await assertActiveAccount(owner);
+      }
+      const wr = await sendWeapi();
       const wText = await wr.text();
       let wJson = null;
       try {
@@ -946,6 +1813,21 @@
     }
     if (!json) throw new Error(`接口 ${apiPath} 返回非 JSON 内容 (HTTP ${r.status})`);
     return json;
+
+    function sendWeapi() {
+      const payload = { ...paramsObj, csrf_token: csrf };
+      const enc = asrsea(JSON.stringify(payload), WEAPI_PUBKEY, WEAPI_MODULUS, WEAPI_NONCE);
+      const weapiUrl =
+        apiPath.replace(/^\/api\//, '/weapi/') + (csrf ? `?csrf_token=${encodeURIComponent(csrf)}` : '');
+      const wForm = new URLSearchParams({ params: enc.encText, encSecKey: enc.encSecKey });
+      return W.fetch(weapiUrl, {
+        method: 'POST',
+        credentials: 'include',
+        redirect: 'error',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: wForm.toString(),
+      });
+    }
   }
 
   function callWmTokenOnce(key) {
@@ -1013,11 +1895,11 @@
     return '';
   }
 
-  async function uploadBufferToNos(buffer, contentType, onProgress) {
+  async function uploadBufferToNos(buffer, contentType, onProgress, ext = 'jpg') {
     if (onProgress) onProgress('申请 NOS 上传凭证...');
     const alloc = await postNeteaseApi('/api/nos/token/alloc', {
-      filename: 'a.jpg',
-      ext: 'jpg',
+      filename: 'a.' + ext,
+      ext,
       type: 'image',
       bucket: 'yyimgs',
       local: 'false',
@@ -1107,12 +1989,42 @@
       }
     }
     status.style.color = message.startsWith('✅') ? '#3ecf8e' : '#f0b429';
-    status.textContent = message + (prepared.modeNote ? ' · ' + prepared.modeNote : '');
+    status.textContent = message + (prepared.modeNote ? ' · 本地处理：' + prepared.modeNote : '');
+  }
+
+  // 每次刷新都会替换 currentUser 对象；另查一次当前登录账号，覆盖其他标签页换号的情况。
+  async function assertActiveAccount(user) {
+    const csrf = getCsrf();
+    const latest = user && user === currentUser ? await fetchCurrentUser() : null;
+    if (!latest || user !== currentUser || csrf !== getCsrf() || String(latest.uid) !== String(user.uid)) {
+      throw new Error('账号已变化或面板已刷新，操作已停止，请确认当前账号后重试');
+    }
+  }
+
+  async function prepareAccountUpload(user, file, opts, onProgress) {
+    const prepared = await prepareUploadPayload(file, opts, onProgress);
+    await assertActiveAccount(user);
+    const upload = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+    return { ...upload, prepared };
+  }
+
+  // 详情接口可能滞后。只有资源 ID 或地址与此次提交一致，才能把回读归到这次修改。
+  async function verifyBoundImage(upload, boundUrl, detailUrl, detailId, sizes) {
+    const expectedUrl = mediaUrl(boundUrl) || mediaUrl(`https://p1.music.126.net/${upload.objectKey}.jpg`);
+    const observedUrl = mediaUrl(detailUrl);
+    const hasExactId = typeof detailId === 'string' || Number.isSafeInteger(detailId);
+    const matches = hasExactId
+      ? String(detailId) === String(upload.docId)
+      : observedUrl && expectedUrl && new URL(observedUrl).pathname === new URL(expectedUrl).pathname;
+    if (!matches || !observedUrl) {
+      return { cleanBase: '', results: [{ label: '当前图片', error: '详情尚未同步或无法确认新图，请稍后刷新' }] };
+    }
+    return verifyCdnUrls(observedUrl, sizes);
   }
 
   async function setDynamicAvatarFlow(file, transcodeOpts, onProgress) {
-    const prepared = await prepareUploadPayload(file, transcodeOpts, onProgress);
-    const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+    const user = currentUser;
+    const { prepared, objectKey, docId } = await prepareAccountUpload(user, file, transcodeOpts, onProgress);
 
     if (onProgress) onProgress('生成风控签名并绑定动态头像...');
     const checkToken = await acquireRiskCheckToken();
@@ -1120,6 +2032,7 @@
       throw new Error('未能从页面获取 WM.getToken 风控签名，请确认已开启「桌面版网站」并刷新页面后再试');
     }
 
+    await assertActiveAccount(user);
     const res = await postNeteaseApi('/api/user/avatar/upload/v1', {
       imgid: String(docId),
       checkToken,
@@ -1135,9 +2048,11 @@
   }
 
   async function setDynamicPlaylistCoverFlow(playlistId, file, transcodeOpts, onProgress) {
-    const prepared = await prepareUploadPayload(file, transcodeOpts, onProgress);
-    const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+    const user = currentUser;
+    const upload = await prepareAccountUpload(user, file, transcodeOpts, onProgress);
+    const { prepared, docId } = upload;
 
+    await assertActiveAccount(user);
     if (onProgress) onProgress(`绑定歌单封面 (docId=${docId})...`);
     let bindRes = await postNeteaseApi('/api/playlist/cover/update', {
       id: String(playlistId),
@@ -1146,6 +2061,7 @@
     if (!bindRes || bindRes.code !== 200) {
       const checkToken = await acquireRiskCheckToken();
       if (checkToken) {
+        await assertActiveAccount(user);
         bindRes = await postNeteaseApi('/api/playlist/cover/update', {
           id: String(playlistId),
           coverImgId: String(docId),
@@ -1160,20 +2076,18 @@
     }
 
     if (onProgress) onProgress('回读歌单详情与 200y200 缩略图验帧...');
-    let coverUrl = bindRes.url || (bindRes.data && bindRes.data.url) || '';
+    let playlist;
     try {
       const detail = await postNeteaseApi('/api/v6/playlist/detail', { id: String(playlistId), n: '0' });
-      if (detail && detail.playlist && detail.playlist.coverImgUrl) {
-        coverUrl = detail.playlist.coverImgUrl;
-      }
+      playlist = detail?.playlist;
     } catch (_) {}
-    if (!coverUrl) coverUrl = `https://p1.music.126.net/${objectKey}.jpg`;
-
-    const verified = await verifyCdnUrls(coverUrl, ['', '200y200']);
+    const verified = await verifyBoundImage(upload, bindRes.url || bindRes.data?.url,
+      playlist?.coverImgUrl, playlist?.coverImgId_str || playlist?.coverImgId, ['', '200y200']);
     return { docId, coverUrl: verified.cleanBase, prepared, verified: verified.results };
   }
 
   async function restorePlaylistCover(playlistId, oldCoverImgId) {
+    await assertActiveAccount(currentUser);
     const res = await postNeteaseApi('/api/playlist/cover/update', {
       id: String(playlistId),
       coverImgId: String(oldCoverImgId),
@@ -1191,14 +2105,17 @@
 
   // ---- v1.2.0：个人主页动态背景图（保持原图宽高比） ----
   async function setDynamicBackgroundFlow(uid, file, transcodeOpts, onProgress) {
-    const prepared = await prepareUploadPayload(file, { ...transcodeOpts, scene: 'background' }, onProgress);
-    const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+    const user = currentUser;
+    const upload = await prepareAccountUpload(user, file, { ...transcodeOpts, scene: 'background' }, onProgress);
+    const { prepared, docId } = upload;
 
+    await assertActiveAccount(user);
     if (onProgress) onProgress(`绑定个人主页背景图 (docId=${docId})...`);
     let res = await postNeteaseApi('/api/user/background/upload/v1', { imgid: String(docId) });
     if (!res || res.code !== 200) {
       const checkToken = await acquireRiskCheckToken();
       if (checkToken) {
+        await assertActiveAccount(user);
         res = await postNeteaseApi('/api/user/background/upload/v1', { imgid: String(docId), checkToken });
       }
     }
@@ -1209,14 +2126,13 @@
     }
 
     if (onProgress) onProgress('回读个人主页背景与缩略图校验...');
-    let bgUrl = toHttps(res.url || res.backgroundUrl || '');
+    let profile;
     try {
       const det = await postNeteaseApi(`/api/v1/user/detail/${uid}`, {});
-      if (det && det.profile && det.profile.backgroundUrl) bgUrl = toHttps(det.profile.backgroundUrl);
+      profile = det?.profile;
     } catch (_) {}
-    if (!bgUrl) bgUrl = `https://p1.music.126.net/${objectKey}.jpg`;
-
-    const verified = await verifyCdnUrls(bgUrl, ['', '400y400']);
+    const verified = await verifyBoundImage(upload, res.url || res.backgroundUrl,
+      profile?.backgroundUrl, profile?.backgroundImgIdStr || profile?.backgroundImgId, ['', '400y400']);
     return { docId, backgroundUrl: verified.cleanBase, prepared, verified: verified.results };
   }
 
@@ -1260,9 +2176,11 @@
   }
 
   async function setVoicelistCoverFlow(voicelistId, file, transcodeOpts, onProgress) {
-    const prepared = await prepareUploadPayload(file, transcodeOpts, onProgress);
-    const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+    const user = currentUser;
+    const upload = await prepareAccountUpload(user, file, transcodeOpts, onProgress);
+    const { prepared, docId } = upload;
 
+    await assertActiveAccount(user);
     if (onProgress) onProgress(`绑定播客合集封面 (docId=${docId})...`);
     const res = await postNeteaseApi('/api/content/voicelist/cover/upload', {
       id: String(voicelistId),
@@ -1276,21 +2194,20 @@
     }
 
     if (onProgress) onProgress('回读播客合集详情与 200y200 缩略图...');
-    let coverUrl = '';
+    let detail;
     try {
-      const detail = await fetchVoicelistDetail(voicelistId);
-      coverUrl = toHttps(detail.coverUrl || '');
+      detail = await fetchVoicelistDetail(voicelistId);
     } catch (_) {}
-    if (!coverUrl) coverUrl = `https://p1.music.126.net/${objectKey}.jpg`;
-
-    const verified = await verifyCdnUrls(coverUrl, ['', '200y200']);
+    const verified = await verifyBoundImage(upload, res.url || res.data?.url,
+      detail?.coverUrl, detail?.coverImgIdStr || detail?.coverImgId, ['', '200y200']);
     return { docId, coverUrl: verified.cleanBase, prepared, verified: verified.results };
   }
 
   async function setVoiceCoverFlow(voicelistId, voiceIds, applyAll, file, transcodeOpts, onProgress) {
-    const prepared = await prepareUploadPayload(file, transcodeOpts, onProgress);
-    const { objectKey, docId } = await uploadBufferToNos(prepared.buffer, prepared.contentType, onProgress);
+    const user = currentUser;
+    const { prepared, objectKey, docId } = await prepareAccountUpload(user, file, transcodeOpts, onProgress);
 
+    await assertActiveAccount(user);
     if (onProgress) onProgress(`提交单集封面 (${applyAll ? '该播客全部单集' : voiceIds.length + ' 集'})...`);
     const res = await postNeteaseApi('/api/voice/workbench/voice/update/cover', {
       total: applyAll ? 'true' : 'false',
@@ -1314,6 +2231,93 @@
     };
   }
 
+  // 动态配图先登记图片，再单独确认发布。使用网页版的字符串 ID，防止 18 位数字被舍入。
+  function exactId(value) {
+    if (typeof value !== 'string' && !Number.isSafeInteger(value)) return '';
+    return /^[1-9]\d*$/.test(value) ? String(value) : '';
+  }
+
+  async function registerEventPicture(docId, info) {
+    const format = info.format.toLowerCase();
+    const query = new URLSearchParams({ imgid: docId, format });
+    const res = await getW().fetch('/upload/event/img/v1?' + query, {
+      credentials: 'include', cache: 'no-store', redirect: 'error',
+    });
+    if (!res.ok) throw new Error('配图登记失败，HTTP ' + res.status);
+    const data = JSON.parse(await res.text(), (key, value, context) => {
+      if (/Id$/.test(key) && typeof value === 'number' && context?.source) return context.source;
+      return value;
+    });
+    const pic = data?.picInfo;
+    if (data?.code !== 200 || !pic) throw new Error('配图登记失败，返回码 ' + (data?.code || '未知') + '。可尝试原始 GIF。');
+    const read = key => exactId(pic[key + 'Str']) || exactId(pic[key]);
+    const originId = read('originId'), squareId = read('squareId'), rectangleId = read('rectangleId');
+    if (!originId || !squareId || !rectangleId) throw new Error('缺少精确的原图或缩略图 ID，已停止。');
+    const result = {
+      originId, squareId, rectangleId,
+      width: Number(pic.width) || info.width, height: Number(pic.height) || info.height,
+      format: pic.format || format, index: 0,
+    };
+    // PC 和静态派生图使用独立的资源 ID，缺失时不能拿其他尺寸或动画的 ID 代填。
+    for (const key of ['pcSquareId', 'pcRectangleId', 'originJpgId']) {
+      const id = read(key);
+      if (id) result[key] = id;
+    }
+    return result;
+  }
+
+  async function uploadEventPicture(user, buffer, report) {
+    const info = inspectImageBuffer(buffer);
+    if (!info.animated || !info.width || !info.height || buffer.byteLength > MAX_BYTES) {
+      throw new Error('请选择 5 MiB 内的多帧 GIF、APNG 或 WebP。');
+    }
+    const ext = info.format.toLowerCase();
+    await assertActiveAccount(user);
+    const { docId, objectKey } = await uploadBufferToNos(buffer, mimeOfFormat(info.format), report, ext);
+    if (!exactId(docId)) throw new Error('未取得精确的上传 ID。');
+    await assertActiveAccount(user);
+    report('正在登记动态配图…');
+    const pic = await registerEventPicture(docId, info);
+    report('正在回读上传的原文件…');
+    const key = objectKey.split('/').map(encodeURIComponent).join('/');
+    const url = 'https://p1.music.126.net/' + key + (/\.\w+$/.test(key) ? '' : '.' + ext);
+    const { results: [original] } = await verifyCdnUrls(url, ['']);
+    return { docId, pic, original };
+  }
+
+  // 即使返回了新 ID，图片 URL 仍可能指向旧图。两个来源都能读到时必须一致。
+  async function verifyUploadedImage(url, id, expected, sizes) {
+    if (!url) return null;
+    const pathId = new URL(url).pathname.match(/\/(\d+)(?:\.\w+)?$/)?.[1];
+    if ((!id && !pathId) || (id && id !== expected) || (pathId && pathId !== expected)) return null;
+    const { results } = await verifyCdnUrls(url, sizes);
+    return results;
+  }
+
+  // 只核对服务端返回的这条动态及本次配图，不能用 NOS 文件替代已发布结果。
+  async function verifyEventPicture(user, eventId, event, pic) {
+    if (!event?.pics?.[0]?.originUrl && eventId) {
+      await assertActiveAccount(user);
+      const feed = await postNeteaseApi('/api/event/get/' + user.uid, { time: -1, limit: 20, getcounts: true });
+      if (feed.code !== 200) return null;
+      event = feed.events?.find(item => (exactId(item.idStr) || exactId(item.id)) === eventId);
+    }
+    if (event?.user?.userId && String(event.user.userId) !== String(user.uid)) return null;
+    if (eventId && event?.id && (exactId(event.idStr) || exactId(event.id)) !== eventId) return null;
+    const image = event?.pics?.[0];
+    if (!image) return null;
+    const variants = [['origin', '动态原图'], ['pcSquare', '电脑方图'], ['pcRectangle', '电脑横图']];
+    return Promise.all(variants.map(async ([key, label]) => {
+      const url = mediaUrl(image[key + 'Url']);
+      const expected = pic[key + 'Id'];
+      const ids = [image, image.picInfo].map(obj =>
+        exactId(obj?.[key + 'IdStr']) || exactId(obj?.[key + 'Id'])).filter(Boolean);
+      if (!url || !expected || ids.some(id => id !== expected)) return { label };
+      const results = await verifyUploadedImage(url, ids[0], expected, ['']);
+      return { ...results?.[0], label };
+    }));
+  }
+
   async function fetchCurrentUser() {
     const acc = await postNeteaseApi('/api/nuser/account/get', {});
     if (acc && acc.profile && acc.profile.userId) {
@@ -1323,15 +2327,7 @@
         avatarUrl: toHttps(acc.profile.avatarUrl || ''),
       };
     }
-    const W = getW();
-    const gu = W.GUser || window.GUser;
-    if (gu && gu.userId > 0) {
-      return {
-        uid: gu.userId,
-        nickname: gu.nickname || '当前用户',
-        avatarUrl: toHttps(gu.avatarUrl || ''),
-      };
-    }
+    // 页面缓存的 GUser 可能仍属于已退出的账号。
     return null;
   }
 
@@ -1382,15 +2378,15 @@
     });
   }
 
-  function parsePlaylistInput(raw) {
+  function parseResourceInput(raw, kind) {
     const s = String(raw || '').trim();
     if (/^[1-9]\d*$/.test(s)) return s;
     try {
       const url = new URL(s);
       if (!/^https?:$/.test(url.protocol) || !/^(?:y\.)?music\.163\.com$/i.test(url.hostname)) return '';
       const page = url.hash.startsWith('#/') ? new URL(url.hash.slice(1), url.origin) : url;
-      const match = /^\/(?:m\/)?playlist(?:\/(\d+))?\/?$/.exec(page.pathname);
-      const id = match && (match[1] || page.searchParams.get('id'));
+      const match = /^\/(?:m\/)?(playlist|song|album)(?:\/(\d+))?\/?$/.exec(page.pathname);
+      const id = match && match[1] === kind && (match[2] || page.searchParams.get('id'));
       return /^[1-9]\d*$/.test(id || '') ? id : '';
     } catch (_) {
       return '';
@@ -1398,7 +2394,7 @@
   }
 
   // ============================================================
-  // 4. UI 组件：桌面 & 手机浏览器自适应胶囊启动器与双标签页主面板
+  // 4. UI 组件：桌面 & 手机浏览器自适应胶囊启动器与主面板
   // ============================================================
   let currentUser = null;
   const backupCoverIds = new Map();
@@ -1410,7 +2406,7 @@
   const launcher = document.createElement('button');
   launcher.id = LAUNCHER_ID;
   launcher.type = 'button';
-  launcher.title = '打开网易云动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面）';
+  launcher.title = '打开网易云动态图助手（账号图片 / 动图制作）';
   launcher.style.cssText = [
     'position:fixed',
     'right:18px',
@@ -1474,22 +2470,45 @@
       当前浏览器缺少动画转码能力。可从「文件」选取 ≤5 MiB 的原始 GIF、APNG 或动画 WebP。头像与封面建议选正方形，背景可保留原比例。静态图仍可裁切。
     </div>
 
-    <!-- 顶部四 Tab 切换 -->
-    <div id="ncm-dm-tabbar" style="display:flex;background:#1f1f25;border-bottom:1px solid #2e2e38;padding:0 6px;">
-      <button data-tab="avatar" type="button" title="动态头像替换" style="flex:1;padding:9px 4px;border:none;border-bottom:2px solid #e60026;background:transparent;color:#fff;font-weight:600;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap;">
-        👤 头像
-      </button>
-      <button data-tab="playlist" type="button" title="歌单动态封面（批量）" style="flex:1;padding:9px 4px;border:none;border-bottom:2px solid transparent;background:transparent;color:#9c9ca8;font-weight:600;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap;">
-        💿 歌单封面
-      </button>
-      <button data-tab="background" type="button" title="个人主页动态背景图" style="flex:1;padding:9px 4px;border:none;border-bottom:2px solid transparent;background:transparent;color:#9c9ca8;font-weight:600;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap;">
-        🖼️ 主页背景
-      </button>
-      <button data-tab="podcast" type="button" title="播客合集与单集动态封面" style="flex:1;padding:9px 4px;border:none;border-bottom:2px solid transparent;background:transparent;color:#9c9ca8;font-weight:600;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap;">
-        🎙️ 播客封面
-      </button>
+    <style>
+      #ncm-dm-home { padding:14px;overflow:auto;overscroll-behavior:contain }
+      #ncm-dm-home h3 { color:#c2c2cf;font:600 12px/1.5 sans-serif;margin:0 0 9px }
+      #ncm-dm-home .dm-grid { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px }
+      #ncm-dm-home button { display:flex;align-items:center;text-align:left;gap:9px;padding:10px;border:1px solid #3a3a45;border-radius:9px;background:#25252e;color:#fafafa;cursor:pointer;font:600 13px/1.5 sans-serif }
+      #ncm-dm-home button:hover { border-color:#ec6377;background:#32262e }
+      #ncm-dm-home svg { flex-shrink:0;width:19px;height:19px;fill:none;stroke:#ff8093;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round }
+      #ncm-dm-home small { display:block;color:#aaaabb;font:11px/1.45 sans-serif }
+      #ncm-dm-home #ncm-dm-account button { background:#30242c }
+      #ncm-dm-home #ncm-dm-account button:hover { background:#412933 }
+      #ncm-dm-home [data-tab=note] { grid-column:1/-1 }
+      .ncm-dm-share { flex-direction:column;gap:10px;padding:14px;overflow:auto;overscroll-behavior:contain }
+      .ncm-dm-share > * { min-width:0;flex-shrink:0 }
+      .ncm-dm-share :is(input,textarea,select,button) { box-sizing:border-box;padding:8px 10px;border:1px solid #464651;border-radius:8px;font:inherit;color:#fafafa;background:#292931;min-width:0 }
+      .ncm-dm-share :is(button,select) { cursor:pointer }
+      .ncm-dm-share small { font:12px/1.55 sans-serif;color:#bcbccb;overflow-wrap:anywhere;white-space:pre-wrap }
+      .ncm-dm-share .dm-fields { display:flex;gap:7px;flex-wrap:wrap }
+      .ncm-dm-share .dm-fields > :last-child { flex:1 }
+      .ncm-dm-share [data-share=publish] { background:#cf1134;border-color:#cf1134;font-weight:bold }
+      .ncm-dm-share button:disabled { opacity:.5;cursor:default }
+      .ncm-dm-share [data-share=picker] { border-radius:8px;background:#101014;padding:10px;display:grid;gap:8px }
+      .ncm-dm-share [hidden] { display:none !important }
+      .ncm-dm-share [data-share=picker] canvas { display:block;margin:auto;max-width:100%;max-height:190px }
+      .ncm-dm-share [data-share=slider] { accent-color:#e60026;padding:0;flex:1 }
+      .ncm-dm-share [data-share=coverFile] { width:100% }
+      .ncm-dm-share a { color:#ff9aab }
+    </style>
+    <div id="ncm-dm-home">
+      <h3>账号图片</h3>
+      <div class="dm-grid" id="ncm-dm-account"></div>
+      <div id="ncm-dm-scenes" style="display:grid;margin-top:8px"></div>
+      <h3 style="margin-top:15px">动态分享 · 测试版</h3>
+      <div class="dm-grid" id="ncm-dm-shares"></div>
+      <div style="margin-top:11px;color:#aaaabb;font-size:11.5px">请先核对登录账号。提交后，审核状态与播放效果以网易云客户端为准。</div>
     </div>
-
+    <div id="ncm-dm-tabbar" style="display:none;background:#202027;padding:8px 13px;align-items:center;gap:14px;border-bottom:1px solid #36363f">
+      <button type="button" id="ncm-dm-back" style="border:1px solid #454552;background:#2d2d36;color:#eee;padding:5px 9px;border-radius:6px;cursor:pointer">‹ 全部功能</button>
+      <strong style="font-size:13px"></strong>
+    </div>
     <!-- 共享动图裁切与转码参数栏 -->
     <div id="ncm-dm-transcode-bar" style="padding:9px 15px;background:#18181d;border-bottom:1px solid #2b2b34;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;font-size:11.5px;color:#b4b4c0;">
       <label style="display:flex;align-items:center;gap:5px;">
@@ -1627,6 +2646,7 @@
       </div>
     </div>
 
+    <div id="ncm-dm-pane-studio" style="display:none;flex-direction:column;overflow:auto;overscroll-behavior:contain;padding:14px;gap:10px;"></div>
     <!-- Tab 4: 播客合集 & 单集动态封面 -->
     <div id="ncm-dm-pane-podcast" style="display:none;flex-direction:column;flex:1;min-height:0;">
       <div style="padding:8px 14px;background:#2d2416;border-bottom:1px solid #4a3a1e;color:#f5c76b;font-size:11px;line-height:1.45;">
@@ -1646,7 +2666,6 @@
     const vw = window.innerWidth || document.documentElement.clientWidth || 980;
     const vh = window.innerHeight || document.documentElement.clientHeight || 800;
     const touchPhone = isTouchPhoneDevice();
-
     if (touchPhone && vw > 560) {
       // 手机浏览器「桌面版网站」常见 980px 虚拟视口：按视口比例等比放大使面板铺满手机屏幕宽度
       const z = Math.min(1.95, Math.floor(((vw - 28) / 480) * 100) / 100);
@@ -1727,36 +2746,848 @@
     };
   }
 
-  // ---- Tab 切换 ----
-  const tabBtns = panel.querySelectorAll('[data-tab]');
+  // ---- 动图制作与上传 ----
+  let studio;
+  function openEpisodeTemplates(episodes) {
+    navigate('studio');
+    studio.episodes(episodes);
+  }
+
+  function makeCoverTemplate(info, title, tag, alignPercent, kind = 'episode', lines = []) {
+    const [width, height, label] = {
+      episode: [480, 480, '单集封面'], card: [640, 640, '音乐卡片'], lyrics: [540, 720, '歌词分享卡'],
+    }[kind];
+    const geo = computeGeometry(info.width, info.height, { geometry: 'aspect', aspect: [width, height], targetSize: width, alignPercent });
+    function draw(ctx, image, progress) {
+      const x = ctx.canvas.width, y = ctx.canvas.height;
+      const angle = progress * Math.PI * 2;
+      const pulse = (1 - Math.cos(angle)) / 2;
+      ctx.clearRect(0, 0, x, y);
+      ctx.save();
+      ctx.scale(x / width, y / height);
+      // 静态图用轻微推镜，动图逐帧沿用原画面。
+      const zoom = info.animated ? 1 : 1 + pulse * 0.055;
+      ctx.drawImage(image, geo.sx, geo.sy, geo.sw, geo.sh,
+        width * (1 - zoom) / 2, height * (1 - zoom) / 2, width * zoom, height * zoom);
+      const unit = Math.min(width, height);
+      const pad = unit * 0.075;
+      const text = (value, left, baseline, size, color = 'white', max = width - pad * 2) => {
+        ctx.font = 'bold ' + size + 'px "Microsoft YaHei", sans-serif';
+        ctx.fillStyle = color;
+        ctx.fillText(value, left, baseline, max);
+      };
+      const shade = ctx.createLinearGradient(0, 0, 0, height);
+      shade.addColorStop(0, 'rgba(16,12,24,.28)');
+      shade.addColorStop(0.38, 'rgba(16,12,24,.08)');
+      shade.addColorStop(1, 'rgba(12,9,20,.96)');
+      ctx.fillStyle = shade;
+      ctx.fillRect(0, 0, width, height);
+      const accent = '#ff667c';
+      if (kind === 'episode') {
+        ctx.fillStyle = '#14121ce0';
+        ctx.fillRect(pad, pad, unit * .31, unit * .084);
+        text(tag, pad + unit * .03, pad + unit * .057, unit * .041, '#fff', unit * .24);
+        for (let j = 0; j < 18; j++) {
+          const len = unit * (.012 + .06 * Math.pow(Math.sin(j * .84 + angle), 2));
+          ctx.fillStyle = j % 4 ? '#fff' : accent;
+          ctx.fillRect(width - pad - (j + 1) * unit * .012, pad + unit * .04 - len / 2, unit * .006, len);
+        }
+      }
+      if (kind === 'lyrics') {
+        const active = Math.floor(progress * lines.length);
+        lines.forEach((line, i) => {
+          const base = height - pad - (lines.length - i) * unit * .103;
+          if (i === active) {
+            ctx.fillStyle = accent;
+            ctx.fillRect(pad, base - 29, 5, 32);
+          }
+          text(line, pad + 17, base, i === active ? 35 : 29, i === active ? '#fff' : '#dfdce5', width - pad * 2 - 17);
+        });
+        text(title, pad, height - pad, 21, '#ffb3bf');
+      } else {
+        text(title, pad, height - pad - unit * (lines.length ? .098 : .035), unit * .09);
+        if (lines.length) text(lines[0], pad, height - pad, unit * .046, '#efdfe6');
+      }
+      ctx.fillStyle = accent;
+      ctx.fillRect(pad, height - pad * .45, unit * (.08 + pulse * .22), 4);
+      ctx.restore();
+    }
+    return { width, height, label, draw };
+  }
+
+  async function renderTemplate(source, template, report) {
+    const { info, buffer, bitmap } = source;
+    if (info.animated) {
+      return transcodeToAnimatedWebp(buffer, info, { geometry: 'preserve' }, report, false, template);
+    }
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    // 使用固定时间步长合成静态素材，每轮 2.4 秒，超限先缩小画面。
+    for (const scale of [1, .8, .6, .4]) {
+      canvas.width = Math.round(template.width * scale) || 1;
+      canvas.height = Math.round(template.height * scale) || 1;
+      const encoded = [];
+      let bytes = 44;
+      for (let i = 0; i < 48; i++) {
+        if (i % 4 === 0) report('合成第 ' + (i + 1) + ' / 48 帧');
+        template.draw(ctx, bitmap, i / 48);
+        const frame = extractSingleFrameWebpPayload(await canvasToWebpBuffer(canvas, .83));
+        bytes += 24 + frame.imageChunk.length + (frame.alphChunk?.length || 0);
+        if (bytes > MAX_BYTES) break;
+        encoded.push({ ...frame, durationMs: 50 });
+      }
+      if (encoded.length === 48) {
+        const equal = (a, b) => a === b || (a && b && a.length === b.length && a.every((v, i) => v === b[i]));
+        if (encoded.every(f => equal(f.imageChunk, encoded[0].imageChunk) && equal(f.alphChunk, encoded[0].alphChunk))) {
+          throw new Error('裁切后画面没有变化，请加一句文字或换一张有细节的底图');
+        }
+        return muxAnimatedWebp(encoded, canvas.width, canvas.height);
+      }
+    }
+    throw new Error('文件仍超过 5 MiB，请更换更小的底图');
+  }
+
+  async function verifyEpisodeCover(episode, upload) {
+    const page = await fetchVoicelistVoices(episode.vid, 50, episode.offset);
+    const voice = page.list.find(item => exactId(item.voiceId) === episode.id);
+    const url = mediaUrl(voice?.coverUrl || voice?.coverImgUrl);
+    const id = exactId(voice?.coverImgIdStr) || exactId(voice?.coverImgId);
+    return verifyUploadedImage(url, id, upload.docId, ['', '200y200']);
+  }
+
+  function attachEpisodeUpload(row, file, episode) {
+    const action = row.querySelector('[data-upload]');
+    if (!episode) {
+      action.hidden = true;
+      return action;
+    }
+    const box = document.createElement('div');
+    box.style.cssText = 'width:100%;font-size:12px;overflow-wrap:anywhere;';
+    row.append(box);
+    const status = document.createElement('small');
+    status.setAttribute('role', 'status');
+    box.append(status);
+    function message(text, warn = false) {
+      status.textContent = text;
+      status.style.color = warn ? '#ffbf86' : '#b6dcd1';
+    }
+    action.textContent = '上传到该单集';
+    const id = episode.id;
+    message('目标：' + episode.podcast + ' · 单集 ' + id);
+    action.onclick = async () => {
+      if (action.disabled || !row.isConnected) return;
+      const user = currentUser;
+      if (!user || String(user.uid) !== episode.owner) return message('账号已变化，请刷新后重新导入单集。', true);
+      const dest = episode.podcast + ' / ' + episode.title + '（单集 ' + id + '）';
+      if (!window.confirm('账号：' + user.nickname + '（' + user.uid + '）\n位置：' + dest +
+          '\n文件：' + file.name + '\n将替换这一个单集的公开封面，确认上传？')) return;
+      action.disabled = true;
+      message('正在核对当前账号…');
+      try {
+        await assertActiveAccount(user);
+        if (!row.isConnected) return;
+        const res = await setVoiceCoverFlow(episode.vid, [id], false, file, {
+          geometry: 'square', scene: 'podcast', targetSize: 480, forceTranscode: false,
+        }, msg => message(msg));
+        if (res.result === false) throw new Error('平台未确认更新，请到创作者中心核对。');
+        action.hidden = true;
+        const receipt = '已提交单集 ' + id + '，';
+        message(receipt + '正在核对新封面…');
+        if (user !== currentUser || !row.isConnected) return;
+        const images = await verifyEpisodeCover(episode, res).catch(() => null);
+        if (!images) {
+          message(receipt + '尚未核实新封面，请到创作者中心查看审核与展示。', true);
+        } else {
+          const detail = images.map(img => img.label + (img.error ? '未能验帧' : ' ' + img.frames + ' 帧')).join(' / ');
+          message(receipt + detail + '。公开展示以审核结果为准。', images.some(img => !img.animated));
+        }
+      } catch (error) {
+        message(error.message || String(error), true);
+      } finally {
+        action.disabled = false;
+      }
+    };
+    return action;
+  }
+
+  function createStudio(pane) {
+    pane.innerHTML = `
+      <style>
+        #ncm-dm-pane-studio > * { flex-shrink:0; min-width:0 }
+        #ncm-dm-pane-studio :is(input,textarea,select,button,a) { box-sizing:border-box;padding:8px 10px;border:1px solid #40404d;border-radius:8px;font:inherit;color:#f4f4f6;background:#292931;min-width:0 }
+        #ncm-dm-pane-studio :is(button,a,select) { cursor:pointer;text-decoration:none }
+        #ncm-dm-pane-studio :is(button,a):hover { background:#3b3b47 }
+        #ncm-dm-pane-studio button:disabled { opacity:.55;cursor:default }
+        #ncm-dm-pane-studio [data-s="run"] { flex:1;background:#d80e32;border-color:#d80e32;font-weight:bold }
+        #ncm-dm-pane-studio .dm-row { display:flex;align-items:center;gap:7px;flex-wrap:wrap }
+        #ncm-dm-pane-studio [hidden] { display:none }
+        #ncm-dm-pane-studio small { color:#b6b6c4;font:12px/1.55 sans-serif;overflow-wrap:anywhere }
+        #ncm-dm-pane-studio textarea { resize:vertical;min-height:68px }
+        #ncm-dm-pane-studio article { border-top:1px solid #393942;padding:10px 0 }
+        #ncm-dm-pane-studio article :is(button,a) { padding:7px 6px }
+        #ncm-dm-pane-studio article .dm-row { gap:4px }
+      </style>
+      <button type="button" data-s="episodes">从我的播客选择单集</button>
+      <button type="button" data-s="original" hidden style="background:#c41635;color:white">选已有动图上传</button>
+      <small>勾选单集后点「用已选标题制作封面」即可关联上传。手填标题仅制作文件。</small>
+      <div class="dm-row">
+        <strong style="flex:1">制作新动图</strong>
+        <select data-s="align" aria-label="裁切位置"><option value="50">居中裁切</option><option value="0">靠上 / 左</option><option value="100">靠下 / 右</option></select>
+      </div>
+      <small>480 × 480 · 每行一个标题，每批最多 10 集。</small>
+      <div class="dm-row">
+        <button type="button" data-s="pick">选择底图</button>
+        <small data-s="file" style="flex:1">GIF / APNG / WebP / JPG / PNG</small>
+      </div>
+      <textarea data-s="lines" aria-label="单集标题" placeholder="输入单集标题，每行一个" rows="3"></textarea>
+      <label data-s="number">起始编号　<input aria-label="起始编号" type="number" min="0" max="999999" value="1" style="width:100px"></label>
+      <div class="dm-row">
+        <button type="button" data-s="run">生成动图</button>
+        <button type="button" data-s="cancel" hidden>停止</button>
+        <button type="button" data-s="clear">清空本项</button>
+      </div>
+      <small data-s="report" role="status"></small>
+      <small>生成后逐张确认上传。刷新网页或切换账号会清空结果。</small>
+      <section data-s="results"></section>
+    `;
+    const get = key => pane.querySelector('[data-s="' + key + '"]');
+    const lines = get('lines'), number = get('number').querySelector('input');
+    const run = get('run'), cancel = get('cancel'), report = get('report'), results = get('results');
+    let file, active, episodes = [];
+    let session = 0;
+    const items = new Set();
+    const say = (msg, error = false) => {
+      report.style.color = error ? '#ff969f' : '#a4dfcb';
+      report.textContent = msg;
+    };
+    const change = () => {
+      episodes = [];
+      get('original').hidden = true;
+      lines.value = '';
+      say('');
+    };
+    get('episodes').onclick = () => navigate('podcast');
+    lines.oninput = () => {
+      if (!episodes.length) return;
+      episodes = [];
+      get('original').hidden = true;
+      say('标题已编辑，已解除单集关联。要直接上传请重新导入。', true);
+    };
+    get('original').onclick = async () => {
+      const id = session;
+      if (episodes.length !== 1) return say('请从我的播客导入一个单集后再上传原图。', true);
+      if (items.size >= 20) return say('请先移除部分结果。', true);
+      const episode = episodes[0];
+      try {
+        const original = await pickLocalFile();
+        if (!original || id !== session) return;
+        if (original.size > MAX_BYTES) throw new Error('原图超过 5 MiB，请用下方制作功能缩小画面。');
+        const bytes = await original.arrayBuffer();
+        if (id !== session || episodes[0] !== episode) return;
+        const apply = showOutput(bytes, original.name.replace(/\.[^.]+$/, ''), episode);
+        apply.click();
+        apply.scrollIntoView({ block:'center' });
+      } catch (error) { if (id === session) say(error.message, true); }
+    };
+    get('pick').onclick = async () => {
+      const id = session;
+      const picked = await pickLocalFile();
+      if (id !== session || !picked || active) return;
+      file = picked;
+      get('file').textContent = file.name;
+      say('');
+    };
+    function showOutput(buffer, name, episode) {
+      const info = inspectImageBuffer(buffer);
+      if (!info.animated || info.frames < 2) throw new Error('未检测到多帧输出，已停止');
+      const filename = name.replace(/[\\/:*?"<>|\x00-\x1F]/g, '_').slice(0, 90) + '.' + info.format.toLowerCase();
+      const outputFile = new File([buffer], filename, { type: mimeOfFormat(info.format) });
+      const url = URL.createObjectURL(outputFile);
+      const row = document.createElement('article');
+      row.className = 'dm-row';
+      row.innerHTML = `<img alt="文件缩略图" style="width:84px;height:84px;object-fit:contain;border-radius:8px;background:#16161b">
+        <div style="flex:1;min-width:145px;overflow-wrap:anywhere"><strong></strong><br><small></small>
+          <div class="dm-row" style="font-size:12px;margin-top:5px"><button data-upload type="button" style="background:#bb1634"></button><a>保存</a><button data-remove type="button">移除</button></div></div>`;
+      const thumb = row.querySelector('img');
+      thumb.loading = 'lazy';
+      thumb.src = url;
+      thumb.title = '点击放大或缩小';
+      thumb.style.cursor = 'zoom-in';
+      thumb.onclick = () => {
+        const expand = thumb.style.width !== '100%';
+        thumb.style.width = expand ? '100%' : '84px';
+        thumb.style.height = expand ? 'auto' : '84px';
+        thumb.style.maxHeight = '50vh';
+        thumb.style.cursor = expand ? 'zoom-out' : 'zoom-in';
+      };
+      row.querySelector('strong').textContent = name;
+      row.querySelector('small').textContent = info.width + '×' + info.height + ' · ' + info.frames + ' 帧 · ' +
+        info.format + ' · ' + Math.ceil(buffer.byteLength / 1024) + ' KiB';
+      const save = row.querySelector('a');
+      save.href = url;
+      save.download = filename;
+      const remove = row.querySelector('[data-remove]');
+      const apply = attachEpisodeUpload(row, outputFile, episode);
+      const files = [outputFile];
+      if (navigator.share && navigator.canShare?.({ files })) {
+        const share = document.createElement('button');
+        share.type = 'button';
+        share.textContent = '系统分享';
+        share.onclick = async () => {
+          try { await navigator.share({ files }); }
+          catch (err) { if (err.name !== 'AbortError') say('分享失败，可改用保存', true); }
+        };
+        save.after(share);
+      }
+      remove.onclick = () => {
+        URL.revokeObjectURL(url);
+        row.remove();
+        items.delete(remove);
+      };
+      items.add(remove);
+      results.append(row);
+      return apply;
+    }
+    function reset() {
+      session++;
+      if (active) active.stopped = true;
+      for (const remove of items) remove.click();
+      file = null;
+      get('file').textContent = 'GIF / APNG / WebP / JPG / PNG';
+      number.value = '1';
+      change();
+    }
+    function busy(job) {
+      active = job;
+      for (const control of pane.querySelectorAll('input,textarea,select[data-s],[data-s="pick"],[data-s="original"],[data-s="run"]')) {
+        control.disabled = Boolean(job);
+      }
+      cancel.hidden = !job;
+    }
+    cancel.onclick = () => { if (active) active.stopped = true; };
+    get('clear').onclick = reset;
+    run.onclick = async () => {
+      if (active) return;
+      const list = lines.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const first = number.valueAsNumber;
+      if (!file) return say('请先选择底图', true);
+      if (!list.length || !Number.isInteger(first) || !number.validity.valid) return say('请填写单集标题和有效起始编号', true);
+      if (first + list.length - 1 > Number(number.max)) return say('最后一集的编号不能超过 999999', true);
+      if (list.some(s => Array.from(s).length > 64)) return say('每行请控制在 64 个字以内', true);
+      const batch = list.slice(0, 10);
+      if (items.size + batch.length > 20) return say('本页最多保留 20 个结果，请先保存并移除一部分', true);
+      const job = { stopped: false };
+      const source = {};
+      const id = session;
+      busy(job);
+      let finished = 0;
+      const reportProgress = msg => {
+        if (job.stopped) throw new Error('已停止制作');
+        say('[' + (finished + 1) + '/' + batch.length + '] ' + msg);
+      };
+      try {
+        reportProgress('读取底图…');
+        source.buffer = await file.arrayBuffer();
+        const info = source.info = inspectImageBuffer(source.buffer);
+        if (!info.width || !info.height || !mimeOfFormat(info.format)) throw new Error('请选择有效的 GIF / PNG / WebP / JPG 图片');
+        if (!(await canBrowserTranscodeWebp())) throw new Error('当前内核无法转码，请使用新版 Edge 或 Chrome');
+        if (!info.animated) source.bitmap = await createImageBitmap(new Blob([source.buffer], { type: mimeOfFormat(info.format) }));
+        for (const item of batch) {
+          reportProgress('准备合成…');
+          const tag = 'EP ' + String(first + finished).padStart(2, '0');
+          const template = makeCoverTemplate(info, item, tag, Number(get('align').value));
+          const output = await renderTemplate(source, template, reportProgress);
+          if (job.stopped) throw new Error('已停止制作');
+          const linked = episodes[0]?.title === item ? episodes[0] : null;
+          showOutput(output, tag + ' · ' + item, linked);
+          if (episodes.length) episodes.shift();
+          get('original').hidden = episodes.length !== 1;
+          finished++;
+          lines.value = list.slice(finished).join('\n');
+          number.value = String(first + finished);
+        }
+        say('已生成 ' + finished + ' 张' + (list.length > finished ? '，其余标题已保留，可继续生成' : ''));
+      } catch (err) {
+        if (session === id) say(err.message || String(err), true);
+      } finally {
+        source.bitmap?.close();
+        busy(null);
+      }
+    };
+    return {
+      reset,
+      episodes(imported) {
+        if (active) return say('请等本次制作结束后再导入标题', true);
+        change();
+        episodes = imported;
+        get('original').hidden = episodes.length !== 1;
+        number.value = '1';
+        lines.value = imported.map(item => item.title).join('\n');
+        pane.scrollTop = 0;
+        say('已关联 ' + imported.length + ' 个单集，请核对顺序和起始编号。修改标题将解除关联。');
+      },
+    };
+  }
+
+  // 分享用的 GIF 帧使用独立调色板。预留透明色，避免量化时把透明像素混入实色。
+  function writeGifFrame(gif, ctx, delay, repeat) {
+    const { width, height } = ctx.canvas;
+    const rgba = ctx.getImageData(0, 0, width, height).data;
+    const { quantize, applyPalette } = NcmDynamicGifEncoder;
+    const palette = quantize(rgba, 255, { format: 'rgb444' });
+    const indices = applyPalette(rgba, palette, 'rgb444');
+    const transparentIndex = palette.length;
+    for (let p = 0; p < indices.length; p++) {
+      if (rgba[p * 4 + 3] < 128) indices[p] = transparentIndex;
+    }
+    palette.push([0, 0, 0]);
+    gif.writeFrame(indices, width, height, { palette, delay, repeat, transparent: true, transparentIndex, dispose: 2 });
+  }
+
+  // 原 GIF 只在首个图形控制块之前插入一幅带局部调色板的完整图，保留原帧压缩数据和循环扩展。
+  function prependGifCover(buffer, ctx) {
+    const src = new Uint8Array(buffer);
+    let offset = 13 + ((src[10] & 128) ? 3 * (2 << (src[10] & 7)) : 0);
+    while (src[offset] === 0x21 && [0xff, 0xfe].includes(src[offset + 1])) {
+      offset += 2;
+      while (src[offset]) offset += 1 + src[offset];
+      offset++;
+    }
+    if (src[offset] !== 0x2c && !(src[offset] === 0x21 && src[offset + 1] === 0xf9)) return null;
+    const gif = NcmDynamicGifEncoder.GIFEncoder({ auto: false });
+    writeGifFrame(gif, ctx, 20, 0);
+    const cover = gif.bytesView();
+    if (src.length + cover.length > MAX_BYTES) return null;
+    const out = new Uint8Array(src.length + cover.length);
+    out.set(src.subarray(0, offset));
+    writeFourCC(out, 0, 'GIF89a');
+    out.set(cover, offset);
+    out.set(src.subarray(offset), offset + cover.length);
+    return out.buffer;
+  }
+
+  // 预览和输出共用一套逐帧绘制逻辑。只保留当前解码帧，避免长动图占满内存。
+  async function prepareShareImage(buffer, info, template, format, coverMode, coverFile, choose, report) {
+    if (!info.animated && !template) throw new Error('未检测到多帧动图，请重新选图。');
+    const direct = !template && (format === 'auto' || format === info.format);
+    if (direct && coverMode === 'none' && buffer.byteLength <= MAX_BYTES) return buffer;
+    const gifMode = format === 'GIF' || (format === 'auto' && (!!template || info.format === 'GIF'));
+    const width = template?.width || info.width, height = template?.height || info.height;
+    const prefixOnly = direct && info.format === 'GIF' && coverMode === 'image' && width * height <= 4096 * 4096;
+    let decoder, bitmap, poster;
+    try {
+      if (info.animated && !prefixOnly) {
+        const mime = decoderMimeOf(info.format);
+        if (typeof ImageDecoder !== 'function' || !(await ImageDecoder.isTypeSupported(mime))) {
+          throw new Error('当前浏览器不支持逐帧解码，请用原文件直传或换用新版 Edge / Chrome。');
+        }
+        decoder = new ImageDecoder({ data: buffer, type: mime, preferAnimation: true });
+        await decoder.tracks.ready;
+      } else if (!info.animated) {
+        bitmap = await createImageBitmap(new Blob([buffer], { type: mimeOfFormat(info.format) }));
+      }
+      const count = decoder ? decoder.tracks.selectedTrack?.frameCount : 48;
+      if (!(count > 1)) throw new Error('未检测到多帧动图。');
+      const loops = template || prefixOnly ? Infinity : decoder.tracks.selectedTrack.repetitionCount;
+      const repeat = Number.isFinite(loops) ? (loops || -1) : 0;
+      async function paint(ctx, index) {
+        const { width: w, height: h } = ctx.canvas;
+        ctx.clearRect(0, 0, w, h);
+        if (index === -1) {
+          const scale = Math.max(w / poster.width, h / poster.height);
+          const dw = poster.width * scale, dh = poster.height * scale;
+          ctx.drawImage(poster, (w - dw) / 2, (h - dh) / 2, dw, dh);
+          return;
+        }
+        const image = decoder ? (await decoder.decode({ frameIndex: index })).image : bitmap;
+        try {
+          if (template) template.draw(ctx, image, index / count);
+          else ctx.drawImage(image, 0, 0, w, h);
+          return decoder ? (image.duration || 100000) / 1000 : 50;
+        } finally { if (decoder) image.close(); }
+      }
+
+      let cover = 0;
+      if (coverMode !== 'none') {
+        if (coverMode === 'image') {
+          if (!coverFile) throw new Error('请先选择首帧静图。');
+          poster = await createImageBitmap(coverFile);
+        }
+        cover = await choose({ width, height, count, paint, external: !!poster });
+        if (cover === null) return null;
+        if (!cover && direct && buffer.byteLength <= MAX_BYTES) return buffer;
+      }
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { willReadFrequently: gifMode });
+      if (cover && direct && info.format === 'GIF' && width * height <= 4096 * 4096) {
+        canvas.width = width;
+        canvas.height = height;
+        await paint(ctx, cover);
+        const prefixed = prependGifCover(buffer, ctx);
+        if (prefixed) return prefixed;
+        if (prefixOnly) throw new Error('添加封面后 GIF 超限或文件结构不支持，请先缩小原图或选择 WebP。');
+      }
+      const maxEdge = Math.max(width, height);
+      const start = Math.min(1, (gifMode ? 960 : 1280) / maxEdge);
+      for (const factor of [1, .85, .72, .52, .38, .28]) {
+        canvas.width = Math.max(1, Math.round(width * start * factor));
+        canvas.height = Math.max(1, Math.round(height * start * factor));
+        const frames = [], gif = gifMode ? NcmDynamicGifEncoder.GIFEncoder() : null;
+        let bytes = 44, elapsed = 0, encodedTime = 0;
+        for (let i = cover ? -1 : 0; i < count; i++) {
+          if (i < 0 || i % 3 === 0) {
+            report('编码 ' + (gif ? 'GIF' : 'WebP') + ' · ' + canvas.width + '×' + canvas.height + ' · ' +
+              (i < 0 ? '首帧' : (i + 1) + ' / ' + count + ' 帧'));
+            await new Promise(resolve => setTimeout(resolve, 0));
+          }
+          const duration = await paint(ctx, i < 0 ? cover : i);
+          elapsed += i < 0 ? (gif ? 20 : 16) : duration;
+          const unit = gif ? 10 : 1;
+          const delay = Math.max(gif ? 20 : 1, Math.round(elapsed / unit) * unit - encodedTime);
+          encodedTime += delay;
+          if (gif) {
+            writeGifFrame(gif, ctx, delay, repeat);
+            bytes = gif.bytesView().length + 1;
+          } else {
+            const frame = extractSingleFrameWebpPayload(await canvasToWebpBuffer(canvas, .83));
+            bytes += 24 + frame.imageChunk.length + (frame.alphChunk?.length || 0);
+            frames.push({ ...frame, durationMs: delay });
+          }
+          if (bytes > MAX_BYTES) break;
+        }
+        if (bytes > MAX_BYTES) continue;
+        if (!gif) return muxAnimatedWebp(frames, canvas.width, canvas.height, loops);
+        gif.finish();
+        return gif.bytes().buffer;
+      }
+      throw new Error('保留全部帧后仍超过 5 MiB，请缩短动图或选择 WebP。');
+    } finally {
+      decoder?.close();
+      bitmap?.close();
+      poster?.close();
+    }
+  }
+
+  function createComposer(pane, kind) {
+    const card = kind === 'card', lyrics = kind === 'lyrics', linked = card || lyrics;
+    pane.innerHTML = `
+      <small>${linked ? '卡片作为动态配图随作品分享。' : '笔记可选关联歌曲。'}手机详情可能只显示首帧。上传后需另行确认发布。</small>
+      <div class="dm-fields">
+        <select data-share="type" aria-label="关联作品类型">${linked ? '' : '<option value="noresource">不关联</option>'}<option value="song">歌曲</option>${card ? '<option value="album">专辑</option><option value="playlist">歌单</option>' : ''}</select>
+        <input data-share="resource" aria-label="关联作品" placeholder="输入作品 ID 或网易云链接">
+      </div>
+      <label ${linked ? '' : 'hidden'}><input data-share="make" type="checkbox"> 用底图制作${lyrics ? '逐句高亮歌词卡' : '音乐卡片'}</label>
+      <input data-share="title" hidden maxlength="80" placeholder="${lyrics ? '歌名 · 歌手（选填）' : '卡片作品名'}">
+      <textarea data-share="lines" hidden rows="${lyrics ? 4 : 1}" maxlength="400" placeholder="${lyrics ? '输入 1 至 4 行歌词，每行一句' : '歌手或作者（选填）'}"></textarea>
+      <div class="dm-fields">
+        <select data-share="format" aria-label="输出格式"><option value="auto">格式 · 自动</option><option value="GIF">GIF · 电脑兼容</option><option value="WEBP">WebP · 手机预览</option></select>
+        <select data-share="cover" aria-label="首帧设置"><option value="none">保留首帧</option><option value="frame">从动图选首帧</option><option value="image">另选首帧静图</option></select>
+      </div>
+      <input type="file" data-share="coverFile" aria-label="首帧静图" accept="image/jpeg,image/png,image/webp" hidden>
+      <small data-share="hint"></small>
+      <div class="dm-fields">
+        <button type="button" data-share="upload">选图并上传验帧</button>
+        <button type="button" data-share="clear">清空本项</button>
+      </div>
+      <div data-share="picker" hidden>
+        <canvas aria-label="首帧预览"></canvas>
+        <small data-share="counter"></small>
+        <div class="dm-fields" data-share="controls">
+          <button type="button" data-share="prev" aria-label="上一帧">‹</button>
+          <input data-share="slider" type="range" aria-label="选择首帧" min="0">
+          <button type="button" data-share="next" aria-label="下一帧" style="flex:none">›</button>
+        </div>
+        <div class="dm-fields"><button type="button" data-share="cancel">取消</button><button type="button" data-share="use">使用此首帧</button></div>
+      </div>
+      <small data-share="file" role="status"></small>
+      <a data-share="original" target="_blank" rel="noopener noreferrer" hidden>查看上传原图 ↗</a>
+      <label hidden><input data-share="raw" type="checkbox"> 实验选项：用本次 NOS 原图 ID 替代登记的原图 ID，可能发布失败</label>
+      <textarea data-share="msg" rows="3" maxlength="1000" placeholder="动态正文（选填）" aria-label="动态正文"></textarea>
+      <button type="button" data-share="publish" disabled>确认并公开发布动态</button>
+      <small data-share="status" role="status"></small>
+      <a data-share="event" target="_blank" rel="noopener noreferrer" hidden>查看此条动态 ↗</a>
+      <small>清空或刷新面板会丢弃本页草稿，已上传文件可能保留在网易云。显示效果取决于平台处理和客户端。</small>
+    `;
+    const field = key => pane.querySelector('[data-share="' + key + '"]');
+    const type = field('type'), make = field('make'), title = field('title'), lines = field('lines');
+    const upload = field('upload'), publish = field('publish'), raw = field('raw');
+    const file = field('file'), status = field('status'), original = field('original'), eventLink = field('event');
+    const format = field('format'), cover = field('cover'), coverFile = field('coverFile');
+    let staged, busy = false, session = 0, cancelPicker;
+    function sync() {
+      title.hidden = lines.hidden = !make.checked;
+      coverFile.hidden = cover.value !== 'image';
+      field('resource').hidden = type.value === 'noresource';
+      field('hint').textContent = (make.checked
+        ? '静图或动图居中裁成 ' + (lyrics ? '3:4' : '1:1') + '，自动模式生成 GIF。'
+        : '选择 GIF、APNG 或动画 WebP。自动模式优先保留 5 MiB 内的原文件。') +
+        (cover.value === 'image' ? '先选静图，再选素材。静图居中裁切并置顶。' :
+          cover.value === 'frame' ? '选图后可逐帧预览，选中画面会短暂插入开头。' : '') +
+        (format.value === 'WEBP' ? '部分电脑客户端可能不显示 WebP。' : 'GIF 颜色和透明度有限。');
+      for (const el of pane.querySelectorAll('input,textarea,button,select')) el.disabled = busy;
+      for (const el of [make, title, lines, upload, cover, coverFile, format]) el.disabled = busy || !!staged;
+      type.disabled = busy || !!staged && (linked || staged.sent);
+      if (staged?.sent) raw.disabled = field('resource').disabled = field('msg').disabled = true;
+      publish.disabled = busy || !staged || staged.sent;
+    }
+    function reset() {
+      session++;
+      cancelPicker?.();
+      busy = false;
+      staged = null;
+      type.selectedIndex = format.selectedIndex = cover.selectedIndex = 0;
+      make.checked = raw.checked = false;
+      raw.parentElement.hidden = true;
+      for (const el of pane.querySelectorAll('input:not([type=checkbox]),textarea')) el.value = '';
+      for (const link of [original, eventLink]) {
+        link.hidden = true;
+        link.removeAttribute('href');
+      }
+      file.textContent = status.textContent = '';
+      sync();
+    }
+    function pickCover({ width, height, count, paint, external }) {
+      const box = field('picker'), slider = field('slider'), use = field('use');
+      const canvas = box.querySelector('canvas');
+      const scale = Math.min(1, 480 / Math.max(width, height));
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      field('controls').hidden = external;
+      slider.max = String(count - 1);
+      slider.value = '0';
+      file.textContent = '';
+      box.hidden = false;
+      for (const el of box.querySelectorAll('button,input')) el.disabled = false;
+      box.scrollIntoView({ block: 'nearest' });
+      return new Promise(resolve => {
+        let sequence = 0, selected = null;
+        function finish(value) {
+          sequence++;
+          cancelPicker = null;
+          box.hidden = true;
+          slider.oninput = field('prev').onclick = field('next').onclick = null;
+          use.onclick = field('cancel').onclick = null;
+          canvas.width = 1;
+          resolve(value);
+        }
+        async function show() {
+          const seq = ++sequence;
+          use.disabled = true;
+          const index = external ? -1 : Number(slider.value);
+          field('counter').textContent = external ? '首帧静图 · 居中裁切' : '第 ' + (index + 1) + ' / ' + count + ' 帧';
+          const preview = document.createElement('canvas');
+          preview.width = canvas.width;
+          preview.height = canvas.height;
+          try {
+            await paint(preview.getContext('2d'), index);
+            if (sequence !== seq) return;
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(preview, 0, 0);
+            selected = index;
+            use.disabled = false;
+          } catch (_) {
+            if (sequence === seq) field('counter').textContent = '预览失败，请重新选帧或取消。';
+          }
+        }
+        slider.oninput = show;
+        field('prev').onclick = () => { slider.stepDown(); show(); };
+        field('next').onclick = () => { slider.stepUp(); show(); };
+        use.onclick = () => finish(selected);
+        cancelPicker = field('cancel').onclick = () => finish(null);
+        show();
+      });
+    }
+    make.onchange = format.onchange = cover.onchange = type.onchange = sync;
+    field('clear').onclick = reset;
+    upload.onclick = async () => {
+      const user = currentUser, epoch = session;
+      if (!user) return file.textContent = '请先登录并刷新面板。';
+      if (busy || staged) return;
+      const list = lines.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      if (make.checked && lyrics && (!list.length || list.length > 4)) return file.textContent = '请输入 1 至 4 行歌词。';
+      if (make.checked && card && (!title.value.trim() || list.length > 1)) return file.textContent = '请填写作品名，作者最多一行。';
+      const name = title.value.trim();
+      const poster = cover.value === 'image' ? coverFile.files[0] : null;
+      if (cover.value === 'image' && !poster) return file.textContent = '请先选择首帧静图。';
+      const report = value => {
+        if (epoch !== session) throw new Error('已停止');
+        file.textContent = value;
+      };
+      busy = true;
+      sync();
+      try {
+        const picked = await pickLocalFile();
+        if (!picked || epoch !== session) return;
+        const source = await picked.arrayBuffer();
+        const info = inspectImageBuffer(source);
+        if (!info.width || !info.height) throw new Error('无法识别图片。');
+        if (poster) {
+          const coverInfo = inspectImageBuffer(await poster.arrayBuffer());
+          if (coverInfo.animated || !['PNG', 'JPEG', 'WEBP'].includes(coverInfo.format))
+            throw new Error('首帧请选 PNG、JPEG 或 WebP 静图。');
+        }
+        if (epoch !== session) return;
+        const template = make.checked ? makeCoverTemplate(info, name, '', 50, kind, list) : null;
+        let coverLabel = '';
+        const buffer = await prepareShareImage(source, info, template, format.value, cover.value, poster, async options => {
+          if (epoch !== session) return null;
+          const selected = await pickCover(options);
+          if (selected) coverLabel = '首帧：' + (poster ? poster.name : '第 ' + (selected + 1) + ' 帧');
+          return selected;
+        }, report);
+        if (epoch !== session) return;
+        if (!buffer) return report('已取消，未上传。');
+        const output = inspectImageBuffer(buffer);
+        if (!output.animated) throw new Error('未检测到多帧动图，请重新选图。');
+        const description = [picked.name, coverLabel, make.checked ? [name, ...list].join(' / ') : '',
+          output.format + ' · ' + output.width + '×' + output.height + ' · ' + output.frames + ' 帧'].filter(Boolean).join(' · ');
+        if (epoch !== session) return;
+        if (!window.confirm('账号：' + user.nickname + '（' + user.uid + '）\n' + description +
+            '\n仅上传配图到网易云并验帧，文件可能留存。此步不会发布动态，继续吗？')) return report('已取消上传。');
+        const result = await uploadEventPicture(user, buffer, report);
+        if (epoch !== session) return;
+        const read = result.original;
+        staged = { ...result, description, user, sent: false };
+        raw.parentElement.hidden = result.docId === result.pic.originId;
+        if (read.url) {
+          original.href = read.url;
+          original.hidden = false;
+        }
+        report('配图已登记，尚未发布。\n' + description + '\n上传原图：' +
+          (read.error ? '未能验帧（' + read.error + '）' : read.format + ' · ' + read.frames + ' 帧' + (read.animated ? '' : '，已变为静图')) +
+          (!result.pic.pcSquareId || !result.pic.pcRectangleId ? '\n未返回完整电脑缩略图，电脑端可能不显示。' : ''));
+      } catch (err) {
+        if (epoch === session) file.textContent = '未发布。' + err.message;
+      } finally {
+        if (epoch === session) { busy = false; sync(); }
+      }
+    };
+    publish.onclick = async () => {
+      if (busy || !staged || staged.sent) return;
+      const draft = staged, epoch = session;
+      const { user, description } = draft;
+      const shareType = type.value;
+      const resource = shareType !== 'noresource' ? parseResourceInput(field('resource').value, shareType) : '';
+      const resourceName = type.selectedOptions[0].textContent;
+      if (shareType !== 'noresource' && !resource) return status.textContent = '请填写有效的' + resourceName + ' ID 或对应链接。';
+      const msg = field('msg').value.trim();
+      const pic = { ...draft.pic };
+      if (raw.checked) pic.originId = draft.docId;
+      const destination = resource ? resourceName + ' ID ' + resource : '不关联作品';
+      if (!window.confirm('公开发布到网易云动态？\n账号：' + user.nickname + '（' + user.uid + '）\n' +
+          destination + '\n配图：' + description + (raw.checked ? '（实验原图 ID）' : '') +
+          '\n正文：' + (msg || '（空）') + '\n其他用户可能看到这条动态，动效可能丢失。')) return;
+      busy = true;
+      sync();
+      status.textContent = '正在核对账号和网页签名…';
+      try {
+        const checkToken = await callWmTokenOnce(DEFAULT_RISK_KEY);
+        if (!checkToken) throw new Error('未取得网页签名，请在网易云桌面版网页重试。');
+        await assertActiveAccount(user);
+        if (epoch !== session) return;
+        const params = {
+          type: shareType, msg, pics: JSON.stringify([pic]), checkToken,
+          uuid: 'publish-' + Date.now() + String(crypto.getRandomValues(new Uint32Array(1))[0] % 100000).padStart(5, '0'),
+        };
+        if (resource) params.id = resource;
+        draft.sent = true;
+        status.textContent = '正在发布，请勿重复提交…';
+        const result = await postNeteaseApi('/api/share/friends/resource', params);
+        if (epoch !== session) return;
+        if (result?.code !== 200) {
+          if (!Number.isInteger(result?.code)) throw new Error('无有效响应');
+          status.textContent = '平台未确认发布（' + result.code + '）' + (result.message || result.msg || '') + '，请先核对个人动态。';
+          return;
+        }
+        const id = exactId(result.event?.idStr) || exactId(result.event?.id) || exactId(result.idStr) || exactId(result.id);
+        if (!id && !result.event?.pics?.length) throw new Error('未返回动态信息');
+        if (id) {
+          eventLink.href = 'https://music.163.com/#/event?id=' + id + '&uid=' + user.uid;
+          eventLink.hidden = false;
+        }
+        const receipt = '已提交动态' + (id ? ' ' + id : '') + '。';
+        status.textContent = receipt + '正在回读配图…';
+        const observed = await verifyEventPicture(user, id, result.event, pic).catch(() => null);
+        if (epoch !== session) return;
+        status.textContent = receipt + (!observed ? '未能核实发布后的配图，请稍后查看动态。' :
+          '\n' + observed.map(img => img.label + '：' + (!img.frames ? '未能核实' :
+            img.format + ' · ' + img.frames + ' 帧' + (img.animated ? '' : '，已变为静图'))).join('\n'));
+      } catch (err) {
+        if (epoch === session) status.textContent = draft.sent ? '发布结果未知，未自动重试。请先核对个人动态。' : '未发布。' + err.message;
+      } finally {
+        if (epoch === session) { busy = false; sync(); }
+      }
+    };
+    reset();
+    return { reset };
+  }
+
+  // ---- 统一入口 ----
+  const home = panel.querySelector('#ncm-dm-home');
+  const nav = panel.querySelector('#ncm-dm-tabbar');
   const panes = {
     avatar: panel.querySelector('#ncm-dm-pane-avatar'),
     playlist: panel.querySelector('#ncm-dm-pane-playlist'),
     background: panel.querySelector('#ncm-dm-pane-background'),
     podcast: panel.querySelector('#ncm-dm-pane-podcast'),
+    studio: panel.querySelector('#ncm-dm-pane-studio'),
   };
-
-  tabBtns.forEach((btn) => {
-    btn.onclick = () => {
-      const target = btn.dataset.tab;
-      tabBtns.forEach((b) => {
-        const active = b.dataset.tab === target;
-        b.style.color = active ? '#fff' : '#9c9ca8';
-        b.style.borderBottomColor = active ? '#e60026' : 'transparent';
-      });
-      for (const key of Object.keys(panes)) {
-        if (panes[key]) panes[key].style.display = key === target ? 'flex' : 'none';
-      }
-      // 背景图按原图比例上传，裁切位置选项对其无效，置灰以免误解
-      const alignLabel = panel.querySelector('#ncm-dm-align');
-      if (alignLabel) {
-        const bg = target === 'background';
-        alignLabel.disabled = bg;
-        if (alignLabel.parentElement) alignLabel.parentElement.style.opacity = bg ? '0.4' : '1';
-      }
-    };
-  });
-
+  const accountNames = { avatar: '动态头像', playlist: '歌单封面', background: '主页背景', podcast: '播客封面' };
+  const shares = {
+    note: ['动态笔记配图', '先上传验帧，再决定是否公开发布', 'M4 3h16v18H4zM8 8h8M8 12h8M8 16h4'],
+    card: ['音乐卡片', '随作品发动态', 'M3 5h18v14H3zM15 13V8l3 1M15 13a2 2 0 1 1-4 0 2 2 0 1 1 4 0'],
+    lyrics: ['歌词分享卡', '随歌曲发动态', 'M4 5h16M4 10h10M4 15h6M18 17V9l3 1M18 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0'],
+  };
+  const composers = new Map();
+  function navigate(target) {
+    const isStudio = target === 'studio';
+    home.style.display = target ? 'none' : 'block';
+    nav.style.display = target ? 'flex' : 'none';
+    nav.querySelector('strong').textContent = isStudio ? '播客单集封面' : accountNames[target] || shares[target]?.[0] || '';
+    if (shares[target] && !composers.has(target)) composers.set(target, createComposer(panes[target], target));
+    if (isStudio) studio ||= createStudio(panes.studio);
+    panel.querySelector('#ncm-dm-transcode-bar').style.display = accountNames[target] ? 'flex' : 'none';
+    for (const [key, pane] of Object.entries(panes)) pane.style.display = key === target ? 'flex' : 'none';
+    const align = panel.querySelector('#ncm-dm-align');
+    align.disabled = target === 'background';
+    align.parentElement.style.opacity = align.disabled ? '0.4' : '1';
+  }
+  function addEntry(target, path) {
+    const isStudio = target === 'studio';
+    const entry = document.createElement('button');
+    entry.type = 'button';
+    entry.dataset.tab = target;
+    entry.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg><span></span>';
+    const name = entry.querySelector('span');
+    name.textContent = isStudio ? '播客单集封面' : accountNames[target] || shares[target][0];
+    if (isStudio || shares[target]) {
+      const detail = document.createElement('small');
+      detail.textContent = isStudio ? '按标题批量制作，逐集确认上传' : shares[target][1];
+      name.append(detail);
+    }
+    entry.onclick = () => navigate(target);
+    home.querySelector(shares[target] ? '#ncm-dm-shares' : isStudio ? '#ncm-dm-scenes' : '#ncm-dm-account').append(entry);
+  }
+  const icons = [
+    'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21a8 7 0 0 1 16 0',
+    'M3 5h12M3 10h9M3 15h7M18 17V5l4 2M18 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+    'M3 4h18v16H3zM3 16l5-5 4 4 4-5 5 6M10 8h.01',
+    'M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 10a7 7 0 1 0 14 0M12 17v5M9 22h6',
+    'M3 10v4M7 6v12M12 2v20M17 6v12M21 10v4',
+  ];
+  Object.keys(accountNames).forEach((key, i) => addEntry(key, icons[i]));
+  addEntry('studio', icons[4]);
+  for (const [kind, [, , icon]] of Object.entries(shares)) {
+    const pane = document.createElement('div');
+    pane.id = 'ncm-dm-pane-' + kind;
+    pane.className = 'ncm-dm-share';
+    panel.append(pane);
+    panes[kind] = pane;
+    addEntry(kind, icon);
+  }
+  panel.querySelector('#ncm-dm-back').onclick = () => navigate();
+  navigate();
   // ---- 头像 Tab 交互 ----
   const avCircle = panel.querySelector('#ncm-dm-av-circle');
   const avSquare = panel.querySelector('#ncm-dm-av-square');
@@ -1785,21 +3616,30 @@
     avFramePicker.style.display = 'none';
   }
 
-  async function pickAvatarCoverFrame(file, baseOpts) {
+  async function pickAvatarCoverFrame(file, baseOpts, request) {
     closeAvatarFramePicker();
-    if (!(await canBrowserTranscodeWebp())) return 0;
+    if (!(await canBrowserTranscodeWebp())) throw new Error('当前浏览器无法选择动画首帧，请关闭选帧后重试');
     const rawBuf = await file.arrayBuffer();
     const info = inspectImageBuffer(rawBuf);
-    if (!info.animated || info.frames <= 1) return 0;
+    if (!info.animated || info.frames <= 1) throw new Error('自选首帧需要多帧动图，请重新选择动图或关闭选帧');
     const mime = decoderMimeOf(info.format);
-    if (!(await ImageDecoder.isTypeSupported(mime))) return 0;
+    if (!(await ImageDecoder.isTypeSupported(mime))) throw new Error('当前浏览器无法预览这种动图，请换用其他格式或关闭选帧');
 
     const decoder = new ImageDecoder({ data: rawBuf, type: mime, preferAnimation: true });
-    await decoder.tracks.ready;
+    try {
+      await decoder.tracks.ready;
+    } catch (err) {
+      decoder.close();
+      throw err;
+    }
+    if (request !== refreshRequest) {
+      decoder.close();
+      return null;
+    }
     const totalFrames = decoder.tracks.selectedTrack?.frameCount || info.frames;
     if (totalFrames <= 1) {
       decoder.close();
-      return 0;
+      throw new Error('解码后只有一帧，请重新选择动图或关闭选帧');
     }
 
     return await new Promise((resolve) => {
@@ -1826,8 +3666,10 @@
         currentIdx = Math.max(0, Math.min(totalFrames - 1, idx));
         fpRange.value = String(currentIdx);
         fpCounter.textContent = `第 ${currentIdx + 1} / ${totalFrames} 帧`;
-        fpConfirmBtn.textContent =
-          currentIdx === 0 ? '保持原首帧并上传' : `确认以第 ${currentIdx + 1} 帧为首帧（16ms）并上传`;
+        fpConfirmBtn.disabled = true;
+        fpConfirmBtn.textContent = '正在加载预览…';
+        circleCtx.clearRect(0, 0, 66, 66);
+        squareCtx.clearRect(0, 0, 66, 66);
         const seq = ++renderSeq;
         try {
           const { image } = await decoder.decode({ frameIndex: currentIdx });
@@ -1835,10 +3677,15 @@
             if (seq !== renderSeq || settled) return;
             drawFrameWithMask(circleCtx, image, geo, 66, 66, true);
             drawFrameWithMask(squareCtx, image, geo, 66, 66, Boolean(baseOpts.circleMask));
+            fpConfirmBtn.textContent =
+              currentIdx === 0 ? '保持原首帧并上传' : `确认以第 ${currentIdx + 1} 帧为首帧（16ms）并上传`;
+            fpConfirmBtn.disabled = false;
           } finally {
             image.close();
           }
-        } catch (_) {}
+        } catch (_) {
+          if (seq === renderSeq && !settled) fpConfirmBtn.textContent = '预览失败，请重新选帧或取消';
+        }
       };
 
       fpRange.min = '0';
@@ -1870,12 +3717,15 @@
   }
 
   avCheckBtn.onclick = async () => {
+    const request = refreshRequest;
     const href = avBackup.getAttribute('href');
     if (!href || href === '#') return;
+    avCheckBtn.disabled = true;
     avStatus.style.color = '#f0b429';
     avStatus.textContent = '正在抓取当前头像 CDN 字节检测帧数...';
     try {
       const v = await verifyCdnUrls(href, ['', '180y180']);
+      if (request !== refreshRequest || avUploadBtn.disabled || href !== avBackup.getAttribute('href')) return;
       const r0 = v.results[0];
       const r1 = v.results[1];
       const failed = v.results.filter((r) => r.error);
@@ -1889,8 +3739,11 @@
         avStatus.textContent = `当前头像是静态图：${r0.format}${alphaTag}，共 ${r0.frames} 帧 (${(r0.byteLength / 1024).toFixed(1)} KB)`;
       }
     } catch (err) {
+      if (request !== refreshRequest || avUploadBtn.disabled || href !== avBackup.getAttribute('href')) return;
       avStatus.style.color = '#ff6b6b';
       avStatus.textContent = '检测失败：' + (err.message || err);
+    } finally {
+      avCheckBtn.disabled = avUploadBtn.disabled;
     }
   };
 
@@ -1901,17 +3754,20 @@
       return;
     }
     closeAvatarFramePicker();
+    const request = refreshRequest;
     const file = await pickLocalFile();
-    if (!file || currentUser?.uid !== user.uid) return;
+    if (!file || request !== refreshRequest || currentUser?.uid !== user.uid) return;
     avUploadBtn.disabled = true;
+    avCheckBtn.disabled = true;
     avUploadBtn.style.opacity = '0.6';
     avStatus.style.color = '#f0b429';
     try {
       const opts = getTranscodeOptions('avatar');
       if (avPickCoverBox && avPickCoverBox.checked) {
         avStatus.textContent = '正在加载动图帧，请在上方预览器选择首帧...';
-        const chosenIdx = await pickAvatarCoverFrame(file, opts);
-        if (chosenIdx === null || currentUser?.uid !== user.uid) {
+        const chosenIdx = await pickAvatarCoverFrame(file, opts, request);
+        if (request !== refreshRequest || currentUser?.uid !== user.uid) return;
+        if (chosenIdx === null) {
           avStatus.style.color = '#9c9ca8';
           avStatus.textContent = '已取消选择首帧';
           return;
@@ -1919,19 +3775,22 @@
         if (chosenIdx > 0) opts.insertCoverFrameIndex = chosenIdx;
       }
       const res = await setDynamicAvatarFlow(file, opts, (msg) => {
+        if (request !== refreshRequest) return;
         avStatus.textContent = msg;
       });
-      if (currentUser?.uid !== user.uid) return;
+      if (request !== refreshRequest || currentUser?.uid !== user.uid) return;
       updateAvatarPreview(res.avatarUrl);
 
       showVerification(avStatus, res.prepared, res.verified);
     } catch (err) {
+      if (request !== refreshRequest) return;
       avStatus.style.color = '#ff6b6b';
       avStatus.textContent = '❌ ' + (err.message || err);
       console.error('[网易云动态助手] 头像设置失败:', err);
     } finally {
       closeAvatarFramePicker();
       avUploadBtn.disabled = false;
+      avCheckBtn.disabled = false;
       avUploadBtn.style.opacity = '1';
     }
   };
@@ -1940,10 +3799,10 @@
   const plListEl = panel.querySelector('#ncm-dm-pl-list');
   const plInput = panel.querySelector('#ncm-dm-pl-input');
   const plManualBtn = panel.querySelector('#ncm-dm-pl-manual');
+  const pendingPlaylists = new Map();
 
   function createPlaylistRow(p) {
     const pid = String(p.id);
-    const ownerAtCreation = backupOwner;
     const origCoverId = p.coverImgId_str || (typeof p.coverImgId === 'string' || Number.isSafeInteger(p.coverImgId) ? String(p.coverImgId) : '');
     if (/^[1-9]\d*$/.test(origCoverId) && !changedPlaylists.has(pid) && !backupCoverIds.has(pid)) {
       backupCoverIds.set(pid, origCoverId);
@@ -1977,72 +3836,66 @@
       </div>
     `;
 
-    const imgEl = row.querySelector('[data-role="thumb"]');
-    const linkEl = row.querySelector('a');
     const statusEl = row.querySelector('[data-role="status"]');
     const replaceBtn = row.querySelector('[data-role="replace"]');
     const restoreBtn = row.querySelector('[data-role="restore"]');
 
     if (changedPlaylists.has(pid) && backupCoverIds.has(pid)) restoreBtn.style.display = 'inline-block';
     if (!backupCoverIds.has(pid)) statusEl.textContent = '缺少精确的原封面 ID，本次更换无法一键回退';
+    // 刷新会重建行，把未完成的任务关联到同账号、同歌单的新行。
+    const controls = { row, statusEl, replaceBtn, restoreBtn };
+    function attachOperation(op) {
+      op.controls = controls;
+      replaceBtn.disabled = restoreBtn.disabled = true;
+      statusEl.style.color = '#f0b429';
+      statusEl.textContent = op.message;
+    }
+    if (pendingPlaylists.has(pid)) attachOperation(pendingPlaylists.get(pid));
+
+    async function changeCover(file, oldId) {
+      if (!row.isConnected || pendingPlaylists.has(pid)) return;
+      const op = { message: oldId ? '正在回退原封面…' : '正在处理封面…' };
+      pendingPlaylists.set(pid, op);
+      attachOperation(op);
+      try {
+        const result = oldId
+          ? { coverUrl: await restorePlaylistCover(pid, oldId) }
+          : await setDynamicPlaylistCoverFlow(pid, file, getTranscodeOptions('playlist'), (msg) => {
+              op.message = msg;
+              op.controls.statusEl.textContent = msg;
+            });
+        if (pendingPlaylists.get(pid) !== op) return;
+        const active = op.controls;
+        if (result.coverUrl) {
+          const image = active.row.querySelector('[data-role="thumb"]');
+          image.src = `${result.coverUrl}?param=200y200&_t=${Date.now()}`;
+          image.style.display = 'block';
+          active.row.querySelector('a').href = result.coverUrl;
+        }
+        if (oldId) {
+          changedPlaylists.delete(pid);
+          active.statusEl.style.color = '#9c9ca8';
+          active.statusEl.textContent = '↩️ 已恢复为本次修改前的原封面';
+        } else {
+          changedPlaylists.add(pid);
+          showVerification(active.statusEl, result.prepared, result.verified);
+        }
+        active.restoreBtn.style.display = !oldId && backupCoverIds.has(pid) ? 'inline-block' : 'none';
+      } catch (err) {
+        op.controls.statusEl.style.color = '#ff6b6b';
+        op.controls.statusEl.textContent = '❌ ' + (err.message || err);
+      } finally {
+        if (pendingPlaylists.get(pid) === op) pendingPlaylists.delete(pid);
+        op.controls.replaceBtn.disabled = op.controls.restoreBtn.disabled = false;
+      }
+    }
     replaceBtn.onclick = async () => {
       const file = await pickLocalFile();
-      if (!file || !row.isConnected) return;
-      replaceBtn.disabled = true;
-      restoreBtn.disabled = true;
-      replaceBtn.style.opacity = '0.6';
-      statusEl.style.color = '#f0b429';
-      try {
-        const opts = getTranscodeOptions('playlist');
-        const res = await setDynamicPlaylistCoverFlow(pid, file, opts, (msg) => {
-          statusEl.textContent = msg;
-        });
-        if (backupOwner !== ownerAtCreation) return;
-        if (imgEl && res.coverUrl) {
-          imgEl.src = `${res.coverUrl}?param=200y200&_t=${Date.now()}`;
-          imgEl.style.display = 'block';
-          linkEl.href = res.coverUrl;
-        }
-        changedPlaylists.add(pid);
-        if (backupCoverIds.has(pid)) restoreBtn.style.display = 'inline-block';
-
-        showVerification(statusEl, res.prepared, res.verified);
-      } catch (err) {
-        statusEl.style.color = '#ff6b6b';
-        statusEl.textContent = '❌ ' + (err.message || err);
-        console.error('[网易云动态助手] 歌单封面失败:', err);
-      } finally {
-        replaceBtn.disabled = false;
-        restoreBtn.disabled = false;
-        replaceBtn.style.opacity = '1';
-      }
+      if (file) await changeCover(file);
     };
-
-    restoreBtn.onclick = async () => {
+    restoreBtn.onclick = () => {
       const oldId = backupCoverIds.get(pid);
-      if (!oldId) return;
-      restoreBtn.disabled = true;
-      replaceBtn.disabled = true;
-      statusEl.style.color = '#f0b429';
-      statusEl.textContent = `正在回退原封面 (${oldId})...`;
-      try {
-        const oldUrl = await restorePlaylistCover(pid, oldId);
-        if (backupOwner !== ownerAtCreation) return;
-        if (oldUrl && imgEl) {
-          imgEl.src = `${oldUrl}?param=120y120&_t=${Date.now()}`;
-          linkEl.href = oldUrl;
-        }
-        statusEl.style.color = '#9c9ca8';
-        statusEl.textContent = '↩️ 已恢复为本次修改前的原封面';
-        restoreBtn.style.display = 'none';
-        changedPlaylists.delete(pid);
-      } catch (err) {
-        statusEl.style.color = '#ff6b6b';
-        statusEl.textContent = '❌ ' + (err.message || err);
-      } finally {
-        replaceBtn.disabled = false;
-        restoreBtn.disabled = false;
-      }
+      if (oldId) return changeCover(null, oldId);
     };
 
     return row;
@@ -2053,7 +3906,7 @@
       alert('请先登录网易云音乐，登录后点「刷新」');
       return;
     }
-    const pid = parsePlaylistInput(plInput.value);
+    const pid = parseResourceInput(plInput.value, 'playlist');
     if (!pid) {
       alert('请输入歌单数字 ID，或粘贴网易云音乐的歌单链接');
       return;
@@ -2098,20 +3951,22 @@
     }
     const user = currentUser;
     const file = await pickLocalFile();
-    if (!file || currentUser?.uid !== user.uid) return;
+    if (!file || currentUser !== user) return;
     bgUploadBtn.disabled = true;
     bgUploadBtn.style.opacity = '0.6';
     bgStatus.style.color = '#f0b429';
     try {
       const opts = getTranscodeOptions('background');
       const res = await setDynamicBackgroundFlow(currentUser.uid, file, opts, (msg) => {
+        if (currentUser !== user) return;
         bgStatus.textContent = msg;
       });
-      if (currentUser?.uid !== user.uid) return;
-      updateBackgroundPreview(res.backgroundUrl);
+      if (currentUser !== user) return;
+      if (res.backgroundUrl) updateBackgroundPreview(res.backgroundUrl);
 
       showVerification(bgStatus, res.prepared, res.verified);
     } catch (err) {
+      if (currentUser !== user) return;
       bgStatus.style.color = '#ff6b6b';
       bgStatus.textContent = '❌ ' + (err.message || err);
       console.error('[网易云动态助手] 主页背景设置失败:', err);
@@ -2219,6 +4074,7 @@
         <div data-role="vlist" style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:3px;"></div>
         <button data-role="more" type="button" style="margin-top:6px;width:100%;padding:5px 10px;border-radius:6px;border:1px solid #484854;background:#2c2c34;color:#d2d2dc;cursor:pointer;font-size:11.5px;">加载更多单集</button>
         <div data-role="page-status" aria-live="polite" style="color:#aaa;font-size:11.5px;"></div>
+        <button data-role="templates" type="button" style="margin-top:8px;width:100%;padding:8px;border-radius:7px;border:1px solid #484854;background:#2c2c34;color:#fff;font-size:12px;cursor:pointer;">用已选标题制作封面</button>
         <button data-role="apply" type="button" style="margin-top:8px;width:100%;padding:8px;border-radius:7px;border:none;background:#c20c0c;color:#fff;font-weight:600;font-size:12px;cursor:pointer;">选择图片并应用单集封面</button>
       `;
 
@@ -2227,6 +4083,7 @@
       const allLabel = box.querySelector('[data-role="all-label"]');
       const moreBtn = box.querySelector('[data-role="more"]');
       const pageStatus = box.querySelector('[data-role="page-status"]');
+      const templateBtn = box.querySelector('[data-role="templates"]');
       const applyBtn = box.querySelector('[data-role="apply"]');
       const loadedIds = new Set();
       const selected = new Set();
@@ -2235,11 +4092,12 @@
 
       function appendPage(page) {
         const before = loadedIds.size;
+        const pageOffset = offset;
         offset += page.list.length;
         if (Number.isSafeInteger(page.total) && page.total >= offset) total = page.total;
         else if (total !== null && total < offset) total = null;
         for (const vo of page.list) {
-          if (!vo || !/^\d+$/.test(String(vo.voiceId))) continue;
+          if (!vo || !exactId(vo.voiceId)) continue;
           const id = String(vo.voiceId);
           if (loadedIds.has(id)) continue;
           loadedIds.add(id);
@@ -2249,6 +4107,7 @@
           const title = escHtml(voiceTitle(vo));
           line.innerHTML = `<input type="checkbox" value="${id}" style="accent-color:#e60026;flex-shrink:0;" /><span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${title}">${title}</span>`;
           const input = line.querySelector('input');
+          input.dataset.offset = String(pageOffset);
           input.checked = input.disabled = allBox.checked;
           input.onchange = () => {
             if (input.checked) selected.add(id);
@@ -2277,10 +4136,25 @@
       };
 
       allBox.onchange = () => {
+        templateBtn.textContent = allBox.checked ? '用已选标题制作封面（仅已加载单集）' : '用已选标题制作封面';
         vlist.querySelectorAll('input[type="checkbox"]').forEach((c) => {
           c.checked = allBox.checked || selected.has(c.value);
           c.disabled = allBox.checked;
         });
+      };
+
+      templateBtn.onclick = () => {
+        if (!row.isConnected || !currentUser) return;
+        const titles = Array.from(vlist.querySelectorAll('input:checked'), input => ({
+          owner: String(currentUser.uid), vid, id: input.value, offset: Number(input.dataset.offset), podcast: v.voiceListName || vid,
+          title: input.nextElementSibling.textContent.trim().replace(/[\r\n]+/g, ' '),
+        })).filter(item => item.title);
+        if (!titles.length) {
+          pageStatus.textContent = '请先勾选要制作封面的单集。';
+          return;
+        }
+        pageStatus.textContent = '';
+        openEpisodeTemplates(titles);
       };
 
       applyBtn.onclick = async () => {
@@ -2359,7 +4233,10 @@
     const request = ++refreshRequest;
     ++podcastRequest;
     closeAvatarFramePicker();
+    for (const composer of composers.values()) composer.reset();
     currentUser = null;
+    if (bgUploadBtn.disabled) bgStatus.textContent = '正在刷新账号，请稍后确认背景状态。';
+    if (avUploadBtn.disabled || avCheckBtn.disabled) avStatus.textContent = '正在刷新账号，请稍后确认头像状态。';
     updateAvatarPreview('');
     updateBackgroundPreview('');
     userEl.style.color = '#9c9ca8';
@@ -2373,7 +4250,9 @@
       currentUser = user;
       const owner = user ? String(user.uid) : null;
       if (owner !== backupOwner) {
+        if (backupOwner !== null) studio?.reset();
         backupOwner = owner;
+        pendingPlaylists.clear();
         changedPlaylists.clear();
         backupCoverIds.clear();
         plInput.value = '';

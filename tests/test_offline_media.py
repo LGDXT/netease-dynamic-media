@@ -26,6 +26,7 @@ class OfflineMediaTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
         self.assertNotIn("Traceback", result.stderr)
+        return result
 
     def test_gif_sampling_timing_and_repeat_count(self):
         for repeats, plays in ((None, 1), (0, 0), (2, 3)):
@@ -115,6 +116,25 @@ class OfflineMediaTests(unittest.TestCase):
             self.assertEqual(center[3], 255)
             self.assertGreater(center[2], 180)
             self.assertLess(center[0], 80)
+
+    def test_cover_included_in_total_frame_limit(self):
+        self.frames[0].save(self.root / "in.gif", save_all=True, append_images=self.frames[1:], duration=80)
+        for limit in (1, 2, 3, 6):
+            with self.subTest(limit=limit):
+                result = self.run_cli("in.gif", "out.webp", "--size", "0",
+                                      "--max-frames", limit, "--cover-frame", "3")
+                self.assertIn("总时长=400ms", result.stdout)
+                with Image.open(self.root / "out.webp") as output:
+                    self.assertEqual(output.n_frames, limit)
+                    self.assertGreater(output.convert("RGB").getpixel((16, 16))[2], 180)
+                    if limit > 1:
+                        self.assertEqual(output.info["duration"], 16)
+                        source_ms = 0
+                        for index in range(1, output.n_frames):
+                            output.seek(index)
+                            output.load()
+                            source_ms += output.info["duration"]
+                        self.assertEqual(source_ms, 400)
 
     def test_invalid_arguments_and_missing_inputs(self):
         for args in (("--size", "16384"), ("--max-frames", "-1"), ("--max-kb", "0"),

@@ -5,13 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
-// Pillow-encoded 12 × 8 transparent images with a moving red rectangle.
-const fixtures = {
-  gif: 'R0lGODlhDAAIAIEAAAAAAP8AAAAAAAAAACH/C05FVFNDQVBFMi4wAwEDAAAh+QQBBAAAACwAAAAADAAIAAAIGwABCBxIsKDBgQESHhSYMMBCAA0fRnxIsaLAgAAh+QQBBwAAACwAAAIABgAEAIEAAAD/AAAAAAAAAAAIEAABCAxAUCAAggEMIlRIMCAAIfkEAQkAAAAsAwACAAYABACBAAAA/wAAAAAAAAAACBAAAQgMQFAgAIIBDCJUSDAgADs=',
-  apng: 'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAYAAADN5B7xAAAACGFjVEwAAAADAAAAA1fk63oAAAAaZmNUTAAAAAAAAAAMAAAACAAAAAAAAAAAAAEAGQAABUaqqQAAAB5JREFUeJxjYKA1YPzPwPAfzgEj/ICJVBtor4H2AABOTAIIGV+b5gAAABpmY1RMAAAAAQAAAAYAAAAEAAAAAAAAAAIABwBkAADiI+1nAAAAGmZkQVQAAAACeJxjZEAC/8EIApiQJZAB6RIArEkCBu+S90oAAAAaZmNUTAAAAAMAAAAGAAAABAAAAAMAAAACAAkAZAAAKWfm7gAAABpmZEFUAAAABHicY2RAAv/BCAKYkCWQAekSAKxJAgYCWIUwAAAAAElFTkSuQmCC',
-  apngPoster: 'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAYAAADN5B7xAAAACGFjVEwAAAACAAAAA2qEwsoAAAAeSURBVHicY2CgNWD8z8DwH84BI/yAiVQbaK+B9gAATkwCCBlfm+YAAAAaZmNUTAAAAAAAAAAMAAAACAAAAAAAAAAAAAEAGQAABUaqqQAAACRmZEFUAAAAAXicY2CgNWBE5vwHI7gEihwDFDCRagPtNdAeAAA2TAIIRQ2YCAAAABpmY1RMAAAAAgAAAAYAAAAEAAAAAwAAAAIABwBkAAANJLJbAAAAGmZkQVQAAAADeJxjZEAC/8EIApiQJZAB6RIArEkCBnThHZ4AAAAASUVORK5CYII=',
-  webp: 'UklGRrYAAABXRUJQVlA4WAoAAAASAAAACwAABwAAQU5JTQYAAAAAAAAAAwBBTk1GKAAAAAAAAAEAAAIAAAMAACgAAANWUDhMDwAAAC8CwAAABxD9j/4HIqL/AQBBTk1GKgAAAAEAAAEAAAMAAAMAAEYAAAFWUDhMEQAAAC8DwAAQDxDzH/MfjDpE9D8AAEFOTUYoAAAAAwAAAQAAAgAAAwAAWgAAAFZQOEwPAAAALwLAAAAHEP2P/gciov8BAA==',
-};
+const fixtures = require('./media_fixtures.cjs');
 
 async function main() {
   const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL });
@@ -102,6 +96,80 @@ async function main() {
     assert.deepEqual(results.imageFallback, [4,4,true]);
     assert.match(results.alphaWarning, /^⚠/);
     assert.match(results.alphaOK, /^✅/);
+    const verification = source.slice(source.indexOf('  function showVerification'), source.indexOf('  async function setDynamicAvatarFlow'));
+    const picker = source.slice(source.indexOf('  const fpCounter ='), source.indexOf('  function updateAvatarPreview'));
+    await page.addScriptTag({ content: verification });
+    const avatar = await page.evaluate(async ({ gif, picker }) => {
+      const clip = new File([Uint8Array.from(atob(gif), c => c.charCodeAt(0))], 'avatar.gif');
+      const options = { scene:'avatar', geometry:'square', circleMask:true, insertCoverFrameIndex:1 };
+      const masked = await prepareUploadPayload(clip, options);
+      const decoder = new ImageDecoder({ type:masked.contentType, data:masked.buffer });
+      await decoder.tracks.ready;
+      const durations = [];
+      const corners = [];
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      try {
+        for (let i = 0; i < decoder.tracks.selectedTrack.frameCount; i++) {
+          const { image } = await decoder.decode({ frameIndex:i });
+          durations.push(image.duration / 1000);
+          ctx.clearRect(0, 0, 8, 8);
+          ctx.drawImage(image, 0, 0);
+          corners.push(ctx.getImageData(0, 0, 1, 1).data[3]);
+          image.close();
+        }
+      } finally { decoder.close(); }
+      const status = document.createElement('span');
+      showVerification(status, masked, [{ label:'180y180', format:'WEBP', frames:4, animated:true, hasAlpha:false }]);
+      window.confirm = () => false;
+      const jpeg = new File([await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg'))], 'still.jpg');
+      let cancelled = false;
+      try { await prepareUploadPayload(jpeg, { ...options, insertCoverFrameIndex:0 }); }
+      catch (err) { cancelled = err.message.includes('已取消'); }
+
+      const panel = document.createElement('div');
+      const element = name => panel.querySelector('#ncm-dm-fp-' + name);
+      for (const name of ['counter','circle','square','range','prev','next','confirm','cancel']) {
+        const node = document.createElement(['circle','square'].includes(name) ? 'canvas' : 'button');
+        node.id = 'ncm-dm-fp-' + name;
+        panel.appendChild(node);
+      }
+      const pick = new Function('panel','avFramePicker','refreshRequest', picker + ';return pickAvatarCoverFrame')(panel, panel, 1);
+      const preview = pick(clip, options, 1);
+      const confirm = element('confirm');
+      const deadline = performance.now() + 5000;
+      while (confirm.disabled || !confirm.textContent) {
+        if (performance.now() > deadline) throw new Error('First frame preview timed out');
+        await new Promise(requestAnimationFrame);
+      }
+      const originalDecode = ImageDecoder.prototype.decode;
+      try {
+        ImageDecoder.prototype.decode = async () => { throw new Error('forced preview failure'); };
+        const failed = element('next').onclick();
+        if (!confirm.disabled) throw new Error('Confirmation was enabled while loading');
+        await failed;
+        if (!confirm.disabled || !confirm.textContent.includes('失败')) throw new Error('Failed preview was accepted');
+      } finally { ImageDecoder.prototype.decode = originalDecode; }
+      await element('next').onclick();
+      if (confirm.disabled) throw new Error('Successful preview was rejected');
+      confirm.click();
+      const picked = await preview;
+      const supported = ImageDecoder.isTypeSupported;
+      let refused = 0;
+      try {
+        ImageDecoder.isTypeSupported = async () => false;
+        for (const task of [pick(clip, options, 1), prepareUploadPayload(clip, options)]) {
+          try { await task; } catch (err) { if (err.message.includes('当前浏览器')) refused++; }
+        }
+      } finally { ImageDecoder.isTypeSupported = supported; }
+      return { durations, corners, warning:status.textContent, cancelled, picked, refused };
+    }, { gif:fixtures.gif, picker });
+    assert.deepEqual(avatar.durations, [16,40,70,90]);
+    assert.deepEqual(avatar.corners, [0,0,0,0]);
+    assert.match(avatar.warning, /^⚠.*180y180.*未检出透明通道/);
+    assert.equal(avatar.cancelled, true);
+    assert.equal(avatar.picked, 2);
+    assert.equal(avatar.refused, 2);
     const limited = await page.evaluate(async ({ media, gif }) => {
       // Lower only the test budget so a two-frame reduction exercises every codec normally.
       const prepare = new Function('MAX_BYTES','TARGET_SAFE_BYTES','log',media+';return prepareUploadPayload')(10000, 9500, () => {});
