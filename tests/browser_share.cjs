@@ -1,6 +1,7 @@
 // Exercise the built script in Edge/Chromium. Every request is handled locally.
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs');
 const { chromium } = require('playwright');
 const fixtures = require('./media_fixtures.cjs');
 const gif = Buffer.from(fixtures.gif, 'base64');
@@ -31,12 +32,16 @@ async function main() {
         return json({code:200});
       }
       if (url.hostname === 'p1.music.126.net') {
-        reads.push(url.pathname);
-        const content = reply === 'static' && url.pathname.startsWith('/event/') ? png : uploads.at(-1).buffer;
+        reads.push(url.pathname + url.search);
+        const still = reply === 'flatUpload' || (reply === 'static' && url.pathname.startsWith('/event/')) ||
+          (url.pathname.endsWith('.gif') && url.searchParams.get('param') === '360y360');
+        const content = still ? png : uploads.at(-1).buffer;
         return route.fulfill({body:content,contentType:'image/jpeg'});
       }
       const event = { id: 444, user: { userId: 7 }, pics: [
-        { picInfo:{originIdStr:origin,pcSquareIdStr:'56'}, pcSquareUrl:'https://p1.music.126.net/pc/square.jpg',
+        { picInfo:{originIdStr:origin,pcSquareIdStr:'56',rectangleIdStr:'34',rectangleUrl:'https://p1.music.126.net/pc/34.jpg'},
+          pcSquareUrl:'https://p1.music.126.net/pc/square.jpg',
+          squareIdStr:doc, squareUrl:'https://p1.music.126.net/' + doc + '.jpg?param=360y360',
           originUrl:'https://p1.music.126.net/event/' + (reply === 'stale' ? '111' : origin) + '.jpg' },
       ] };
       switch (url.pathname) {
@@ -52,14 +57,15 @@ async function main() {
         case '/upload/event/img/v1':
           registrations.push([req.method(),url.searchParams.get('imgid'),url.searchParams.get('format')]);
           if (badPic) return json({code:200,picInfo:{originId:'42'}});
-          return route.fulfill({contentType:'application/json', body:'{"code":200,"picInfo":{"originId":'+origin+',"originIdStr":"'+origin+'","squareId":'+square+',"rectangleIdStr":"34","pcSquareIdStr":"56"}}'});
+          return route.fulfill({contentType:'application/json', body:'{"code":200,"picInfo":{"originId":'+origin+',"originIdStr":"'+origin+'","squareId":'+square+',"rectangleIdStr":"34","pcSquareIdStr":"56"'+
+            (url.searchParams.get('format') === 'webp' ? ',"originJpgIdStr":"78"' : '') + '}}'});
         case '/weapi/share/friends/resource':
         case '/api/share/friends/resource':
           posts.push({path:url.pathname,params:form.params ? JSON.parse(form.params) : form});
           if (reply === 'lost') return route.fulfill({status:502,body:'connection lost'});
           if (reply === 'rejected') return json({code:407,message:'未通过'});
           return json({code:200,id:444,event:reply === 'static' ? {} : event});
-        case '/api/event/get/7': return json({code:200,events:[{id:333,pics:[]},event]});
+        case '/api/event/get/7': return json({code:200,events:reply === 'partial' ? [] : [{id:333,pics:[]},event]});
         default: errors.push(url.href); return route.abort();
       }
     });
@@ -103,7 +109,7 @@ async function main() {
         const {image} = await decoder.decode({frameIndex:i});
         canvas.width = image.displayWidth; canvas.height = image.displayHeight;
         ctx.drawImage(image,0,0);
-        if (i === 0 && canvas.width >= 480) {
+        if (i === 0) {
           const row = ctx.getImageData(0,Math.round(canvas.width * .115),canvas.width,1).data;
           topColors = new Set(new Uint32Array(row.buffer)).size;
         }
@@ -113,9 +119,15 @@ async function main() {
       }
       const loop = track.repetitionCount;
       decoder.close();
-      return {frames,durations,loop,topColors};
+      return {frames,durations,loop,topColors,width:canvas.width,height:canvas.height};
     },{data:upload.buffer.toString('base64'),mime:upload.mime});
     await open('note');
+    assert.equal(await el('format').inputValue(),'WEBP');
+    assert.equal(await el('ratio').inputValue(),'');
+    assert.equal(await el('edge').inputValue(),'0');
+    assert.equal(await el('quality').inputValue(),'94');
+    assert.ok(!await el('limit').isChecked());
+    await el('format').selectOption('source');
     await pick('取消上传');
     allow = true;
     await pick('未检测到',png);
@@ -129,6 +141,9 @@ async function main() {
     assert.deepEqual(uploads.at(-1),{buffer:gif,mime:'image/gif'});
     assert.deepEqual(registrations.at(-1),['GET',doc,'gif']);
     assert.match(await el('file').innerText(),/上传原图：GIF · 3 帧/);
+    assert.match(await el('file').innerText(),/CDN 360×360 测试：PNG · 1 帧，缩放后仅剩静图/);
+    assert.ok(await el('motion').isChecked());
+    await el('motion').uncheck();
     assert.equal(posts.length,0);
     await el('msg').fill('带图 & 动态');
     allow = false;
@@ -145,7 +160,7 @@ async function main() {
     await el('publish').click();
     await wait('status','账号已变化');
     assert.equal(posts.length,0);
-    reply = 'normal';
+    reply = 'partial';
     await el('publish').click();
     await wait('status','动态原图：GIF · 3 帧');
     assert.ok(await el('publish').isDisabled());
@@ -172,6 +187,7 @@ async function main() {
     await el('make').check();
     await el('title').fill('晨光');
     await pick();
+    assert.ok(await el('motion').isChecked());
     await el('resource').fill('https://music.163.com/#/song?id=111');
     await el('publish').click();
     await wait('status','有效的专辑');
@@ -182,10 +198,16 @@ async function main() {
     await wait('status','已变为静图');
     assert.equal(posts.at(-1).params.type,'album');
     assert.equal(posts.at(-1).params.id,'111');
-    assert.equal(uploads.at(-1).mime,'image/gif');
-    assert.deepEqual(registrations.at(-1),['GET',doc,'gif']);
+    const [motionPic] = JSON.parse(posts.at(-1).params.pics);
+    for (const key of ['squareId','rectangleId','pcSquareId','pcRectangleId']) assert.equal(motionPic[key],doc);
+    assert.equal(motionPic.originId,origin);
+    assert.equal(motionPic.originJpgId,'78');
+    assert.ok(reads.includes('/'+doc+'.jpg?param=360y360'));
+    assert.match(await el('status').innerText(),/横向预览：WEBP · 3 帧.*平台缩略图/);
+    assert.equal(uploads.at(-1).mime,'image/webp');
+    assert.deepEqual(registrations.at(-1),['GET',doc,'webp']);
     assert.deepEqual((await decode(uploads.at(-1))).durations,[40,70,90]);
-    assert.match(await el('file').innerText(),/640×640 · 3 帧/);
+    assert.match(await el('file').innerText(),/上传：WEBP · 12×8 · 3 帧/);
 
     await open('lyrics');
     await el('make').check();
@@ -195,7 +217,7 @@ async function main() {
     await pick();
     assert.equal(uploads.at(-1).mime,'image/webp');
     assert.deepEqual(registrations.at(-1),['GET',doc,'webp']);
-    assert.match(await el('file').innerText(),/540×720 · 3 帧/);
+    assert.match(await el('file').innerText(),/上传：WEBP · 12×8 · 3 帧/);
     assert.ok(await pane.evaluate(p => p.scrollWidth <= p.clientWidth));
     if (process.env.STUDIO_PREVIEWS) await page.locator('#ncm-dyn-media-panel').screenshot({path:path.join(process.env.STUDIO_PREVIEWS,'lyrics.png')});
     reply = 'stale';
@@ -206,6 +228,7 @@ async function main() {
     assert.ok(!reads.includes('/event/111.jpg'));
 
     await el('clear').click();
+    await el('format').selectOption('source');
     await pick('配图已登记', Buffer.from(fixtures.apng,'base64'));
     assert.deepEqual(registrations.at(-1),['GET',doc,'png']);
     await el('resource').fill('124');
@@ -233,6 +256,7 @@ async function main() {
     assert.ok(await el('event').isHidden());
     await el('type').selectOption('song');
     await el('resource').fill('888');
+    await el('format').selectOption('GIF');
     await el('cover').selectOption('frame');
     const before = allocations.length;
     await select();
@@ -259,7 +283,7 @@ async function main() {
     await el('coverFile').setInputFiles({name:'cover.png',mimeType:'image/png',buffer:png});
     await el('format').selectOption('WEBP');
     await select();
-    await wait('counter','居中裁切');
+    await wait('counter','完整显示');
     assert.ok(await el('controls').isHidden());
     await el('use').click();
     await wait('file','配图已登记');
@@ -275,6 +299,7 @@ async function main() {
     assert.ok(await el('picker').isHidden());
     assert.equal(allocations.length,count);
     await page.evaluate(() => { window.savedDecoder = window.ImageDecoder; window.ImageDecoder = undefined; });
+    await el('format').selectOption('source');
     await el('cover').selectOption('image');
     await el('coverFile').setInputFiles({name:'test.png',mimeType:'image/png',buffer:png});
     await select();
@@ -287,6 +312,7 @@ async function main() {
     await open('card');
     await el('make').check();
     await el('title').fill('静态底图');
+    await el('format').selectOption('GIF');
     await pick('配图已登记',png);
     assert.equal(uploads.at(-1).mime,'image/gif');
     const made = await decode(uploads.at(-1));
@@ -303,7 +329,79 @@ async function main() {
     await wait('file','配图已登记');
     const lyrics = await decode(uploads.at(-1));
     assert.equal(lyrics.topColors,1);
-    assert.deepEqual(lyrics.durations,[20,...Array(48).fill(50)]);
+    assert.deepEqual(lyrics.durations,[16,...Array(48).fill(50)]);
+    await open('note');
+    await el('clear').click();
+    const webp = Buffer.from(fixtures.webp, 'base64');
+    await pick('配图已登记',webp);
+    assert.deepEqual(uploads.at(-1).buffer,webp);
+    await el('clear').click();
+    await el('cover').selectOption('frame');
+    await select(webp);
+    await el('next').click();
+    await el('use').click();
+    await wait('file','配图已登记');
+    const saved = await decode({buffer:webp,mime:'image/webp'});
+    const inserted = await decode(uploads.at(-1));
+    assert.deepEqual(inserted.frames.slice(1),saved.frames);
+    assert.deepEqual(inserted.durations,[16,...saved.durations]);
+    assert.equal(saved.loop,inserted.loop);
+    assert.ok(uploads.at(-1).buffer.includes(webp.subarray(webp.indexOf('ANMF'))));
+    await el('clear').click();
+    await el('ratio').selectOption('1:1');
+    await select();
+    await el('align').fill('100');
+    await wait('counter','从左到右 100%');
+    await el('use').click();
+    await wait('file','配图已登记');
+    const cropped = await decode(uploads.at(-1));
+    assert.deepEqual([cropped.width,cropped.height],[8,8]);
+    await el('clear').click();
+    // An unknown RIFF chunk is legal padding. The original must survive even beyond 5 MiB.
+    const large = Buffer.concat([webp, Buffer.from('JUNK'),Buffer.alloc(4 + 5*1024*1024)]);
+    large.writeUInt32LE(large.length-8,4);
+    large.writeUInt32LE(5*1024*1024,webp.length+4);
+    await pick('配图已登记',large);
+    assert.ok(uploads.at(-1).buffer.equals(large));
+    assert.match(prompts.at(-1),/超过 5 MiB/);
+    await el('clear').click();
+    await el('limit').check();
+    await pick('配图已登记',large);
+    assert.ok(uploads.at(-1).buffer.length < 5*1024*1024);
+    assert.deepEqual((await decode(uploads.at(-1))).durations,saved.durations);
+    await el('clear').click();
+    await el('quality').fill('70');
+    assert.equal(await el('qualityValue').innerText(),'70');
+    reply = 'flatUpload';
+    await pick('未确认上传原图有动画',webp);
+    assert.ok(!uploads.at(-1).buffer.equals(webp));
+    assert.ok(await el('motion').isHidden() && !await el('motion').isChecked());
+    assert.ok(await el('raw').isHidden());
+    reply = 'normal';
+    if (process.env.SHARE_FIXTURE) {
+      const sample = fs.readFileSync(process.env.SHARE_FIXTURE);
+      const source = await decode({buffer:sample,mime:'image/gif'});
+      for (const key of ['note','card','lyrics']) {
+        await open(key);
+        await el('clear').click();
+        if (key !== 'note') {
+          await el('make').check();
+          await el('title').fill('晴天');
+          if (key === 'lyrics') await el('lines').fill('第一行\n第二行');
+        }
+        await pick('配图已登记',sample);
+        const last = uploads.at(-1);
+        const result = await decode(last);
+        assert.equal(last.mime,'image/webp');
+        assert.deepEqual([result.width,result.height],[source.width,source.height]);
+        assert.deepEqual(result.durations,source.durations);
+        assert.ok(await pane.evaluate(p => p.scrollWidth <= p.clientWidth));
+        console.log(key, last.mime, result.width,result.height,result.durations.length,result.durations.reduce((a,b)=>a+b,0),last.buffer.length);
+        if (process.env.STUDIO_PREVIEWS) {
+          fs.writeFileSync(path.join(process.env.STUDIO_PREVIEWS,key+'.webp'),last.buffer);
+        }
+      }
+    }
     assert.deepEqual(errors,[]);
     console.log('PASS note, music card, lyrics, original bytes, exact IDs, separate consent, account, CDN, no duplicate posts');
   } finally { await browser.close(); }

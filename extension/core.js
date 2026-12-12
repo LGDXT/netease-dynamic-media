@@ -1,5 +1,5 @@
 // ============================================================
-// 网易云音乐 · 动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面 / 动态分享）v1.3.1
+// 网易云音乐 · 动态图助手（头像 / 歌单封面 / 主页背景 / 播客封面 / 动态分享）v1.3.2
 //
 // 原型致谢:
 //   核心绕过思路源自 yuan-dev39 (bilibili: 羽瀕川二八卜) 的开源项目:
@@ -31,7 +31,7 @@
     return;
   }
 
-  const VERSION = '1.3.1';
+  const VERSION = '1.3.2';
   const LAUNCHER_ID = 'ncm-dyn-media-launcher';
   const PANEL_ID = 'ncm-dyn-media-panel';
   const DEFAULT_RISK_KEY = 'bd5d2f973ef74cd2a61325a412ae54d9';
@@ -145,12 +145,12 @@
   };
   const getCsrf = () => (document.cookie.match(/(?:^|;\s*)__csrf=([^;]+)/) || [])[1] || '';
   const toHttps = (u) => String(u || '').replace(/^http:\/\//i, 'https://');
-  function mediaUrl(value) {
+  function mediaUrl(value, keepQuery = false) {
     try {
       const url = new URL(toHttps(value));
       if (!value || url.protocol !== 'https:' || url.username || url.password || url.port ||
           !/(?:^|\.)(?:126\.net|127\.net|163\.com)$/i.test(url.hostname)) return '';
-      url.search = '';
+      if (!keepQuery) url.search = '';
       url.hash = '';
       return url.href;
     } catch (_) {
@@ -1063,8 +1063,8 @@
     return { bucket, objectKey, docId };
   }
 
-  async function verifyCdnUrls(baseUrl, sizeParams) {
-    const cleanBase = mediaUrl(baseUrl);
+  async function verifyCdnUrls(baseUrl, sizeParams, keepQuery = false) {
+    const cleanBase = mediaUrl(baseUrl, keepQuery);
     const results = await Promise.all(sizeParams.map(async (param) => {
       const targetUrl = param ? `${cleanBase}?param=${param}` : cleanBase;
       const label = param || '原图';
@@ -1377,8 +1377,8 @@
 
   async function uploadEventPicture(user, buffer, report) {
     const info = inspectImageBuffer(buffer);
-    if (!info.animated || !info.width || !info.height || buffer.byteLength > MAX_BYTES) {
-      throw new Error('请选择 5 MiB 内的多帧 GIF、APNG 或 WebP。');
+    if (!info.animated || !info.width || !info.height) {
+      throw new Error('请选择多帧 GIF、APNG 或 WebP。');
     }
     const ext = info.format.toLowerCase();
     await assertActiveAccount(user);
@@ -1390,40 +1390,61 @@
     report('正在回读上传的原文件…');
     const key = objectKey.split('/').map(encodeURIComponent).join('/');
     const url = 'https://p1.music.126.net/' + key + (/\.\w+$/.test(key) ? '' : '.' + ext);
-    const { results: [original] } = await verifyCdnUrls(url, ['']);
-    return { docId, pic, original };
+    // 缩放结果只是探测。发布后单独回读笔记实际使用的图片。
+    const sizes = ['', '360y360'];
+    const verified = await verifyUploadedImage(mediaUrl(url), docId, docId, sizes);
+    if (!verified) throw new Error('上传原图的地址与图片 ID 不一致，已停止。');
+    let [original, scaled] = verified;
+    if (original.error && !url.endsWith('.jpg')) {
+      const fallback = await verifyUploadedImage(mediaUrl(url.replace(/\.\w+$/, '.jpg')), docId, docId, sizes);
+      if (fallback && !fallback[0].error) [original, scaled] = fallback;
+    }
+    return { docId, pic, original, scaled };
   }
 
   // 即使返回了新 ID，图片 URL 仍可能指向旧图。两个来源都能读到时必须一致。
-  async function verifyUploadedImage(url, id, expected, sizes) {
+  async function verifyUploadedImage(url, id, expected, sizes, keepQuery = false) {
     if (!url) return null;
     const pathId = new URL(url).pathname.match(/\/(\d+)(?:\.\w+)?$/)?.[1];
     if ((!id && !pathId) || (id && id !== expected) || (pathId && pathId !== expected)) return null;
-    const { results } = await verifyCdnUrls(url, sizes);
+    const { results } = await verifyCdnUrls(url, sizes, keepQuery);
     return results;
   }
 
   // 只核对服务端返回的这条动态及本次配图，不能用 NOS 文件替代已发布结果。
-  async function verifyEventPicture(user, eventId, event, pic) {
-    if (!event?.pics?.[0]?.originUrl && eventId) {
-      await assertActiveAccount(user);
-      const feed = await postNeteaseApi('/api/event/get/' + user.uid, { time: -1, limit: 20, getcounts: true });
-      if (feed.code !== 200) return null;
-      event = feed.events?.find(item => (exactId(item.idStr) || exactId(item.id)) === eventId);
-    }
+  async function verifyEventPicture(user, eventId, event, pic, registered) {
     if (event?.user?.userId && String(event.user.userId) !== String(user.uid)) return null;
     if (eventId && event?.id && (exactId(event.idStr) || exactId(event.id)) !== eventId) return null;
-    const image = event?.pics?.[0];
-    if (!image) return null;
-    const variants = [['origin', '动态原图'], ['pcSquare', '电脑方图'], ['pcRectangle', '电脑横图']];
+    const variants = [['origin', '动态原图'], ['square', '方形预览'], ['rectangle', '横向预览'],
+      ['pcSquare', '电脑方图'], ['pcRectangle', '电脑横图']];
+    const receipt = event?.pics?.[0];
+    const imageUrl = (img, key) => mediaUrl(img?.[key + 'Url'] || img?.picInfo?.[key + 'Url'], true);
+    let fresh;
+    if (eventId && variants.some(([key]) => !imageUrl(receipt, key))) {
+      await assertActiveAccount(user);
+      try {
+        const feed = await postNeteaseApi('/api/event/get/' + user.uid, { time: -1, limit: 20, getcounts: true });
+        const match = feed.code === 200 && feed.events?.find(item => (exactId(item.idStr) || exactId(item.id)) === eventId);
+        if (match && (!match.user?.userId || String(match.user.userId) === String(user.uid))) fresh = match.pics?.[0];
+      } catch (_) { /* 列表未同步时保留发布回执中的图片 */ }
+    }
+    if (!receipt && !fresh) return null;
+    // 预览与原图可能共用 URL，但不同缩放参数会改变帧数。只合并完全相同的请求。
+    const requests = new Map();
     return Promise.all(variants.map(async ([key, label]) => {
-      const url = mediaUrl(image[key + 'Url']);
+      const image = imageUrl(receipt, key) ? receipt : fresh;
+      const url = imageUrl(image, key);
       const expected = pic[key + 'Id'];
+      if (!url || !expected) return { label };
       const ids = [image, image.picInfo].map(obj =>
         exactId(obj?.[key + 'IdStr']) || exactId(obj?.[key + 'Id'])).filter(Boolean);
-      if (!url || !expected || ids.some(id => id !== expected)) return { label };
-      const results = await verifyUploadedImage(url, ids[0], expected, ['']);
-      return { ...results?.[0], label };
+      const returned = ids[0] || new URL(url).pathname.match(/\/(\d+)(?:\.\w+)?$/)?.[1];
+      const reverted = key !== 'origin' && returned !== expected && returned === registered[key + 'Id'];
+      if (!returned || (returned !== expected && !reverted) || ids.some(id => id !== returned)) return { label };
+      const cacheKey = returned + ' ' + url;
+      if (!requests.has(cacheKey)) requests.set(cacheKey, verifyUploadedImage(url, returned, returned, [''], true));
+      const results = await requests.get(cacheKey);
+      return { ...results?.[0], label, reverted };
     }));
   }
 
@@ -1576,7 +1597,7 @@
 
     <!-- iOS / WebKit 内核实测兼容提示条（仅在不支持 WebP 编码的浏览器自动显现） -->
     <div id="ncm-dm-webkit-tip" style="display:none;padding:8px 14px;background:#2d2416;border-bottom:1px solid #4a3a1e;color:#f5c76b;font-size:11.5px;line-height:1.45;">
-      当前浏览器缺少动画转码能力。可从「文件」选取 ≤5 MiB 的原始 GIF、APNG 或动画 WebP。头像与封面建议选正方形，背景可保留原比例。静态图仍可裁切。
+      当前浏览器缺少动画转码能力。请从「文件」选取原始 GIF、APNG 或动画 WebP。动态分享可选「保留原文件」。头像、封面和背景限 5 MiB，头像与封面建议选正方形。
     </div>
 
     <style>
@@ -1602,7 +1623,11 @@
       .ncm-dm-share [data-share=picker] { border-radius:8px;background:#101014;padding:10px;display:grid;gap:8px }
       .ncm-dm-share [hidden] { display:none !important }
       .ncm-dm-share [data-share=picker] canvas { display:block;margin:auto;max-width:100%;max-height:190px }
-      .ncm-dm-share [data-share=slider] { accent-color:#e60026;padding:0;flex:1 }
+      .ncm-dm-share input[type=range] { accent-color:#e60026;padding:0;flex:1 }
+      .ncm-dm-share .dm-image-options { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px }
+      .ncm-dm-share .dm-image-options label { display:grid;min-width:0;gap:4px;color:#c7c7d5;font-size:12px }
+      .ncm-dm-share .dm-image-options select { width:100%;padding:7px }
+      .ncm-dm-share .dm-slider { display:flex;align-items:center;gap:8px }
       .ncm-dm-share [data-share=coverFile] { width:100% }
       .ncm-dm-share a { color:#ff9aab }
     </style>
@@ -1862,11 +1887,10 @@
     studio.episodes(episodes);
   }
 
-  function makeCoverTemplate(info, title, tag, alignPercent, kind = 'episode', lines = []) {
-    const [width, height, label] = {
-      episode: [480, 480, '单集封面'], card: [640, 640, '音乐卡片'], lyrics: [540, 720, '歌词分享卡'],
-    }[kind];
-    const geo = computeGeometry(info.width, info.height, { geometry: 'aspect', aspect: [width, height], targetSize: width, alignPercent });
+  function makeCoverTemplate(info, title, tag, alignPercent, kind = 'episode', lines = [], shareGeometry) {
+    const label = { episode: '单集封面', card: '音乐卡片', lyrics: '歌词分享卡' }[kind];
+    const geo = shareGeometry || computeGeometry(info.width, info.height, { geometry: 'square', alignPercent });
+    const width = shareGeometry ? geo.outW : 480, height = shareGeometry ? geo.outH : 480;
     function draw(ctx, image, progress) {
       const x = ctx.canvas.width, y = ctx.canvas.height;
       const angle = progress * Math.PI * 2;
@@ -1874,8 +1898,8 @@
       ctx.clearRect(0, 0, x, y);
       ctx.save();
       ctx.scale(x / width, y / height);
-      // 静态图用轻微推镜，动图逐帧沿用原画面。
-      const zoom = info.animated ? 1 : 1 + pulse * 0.055;
+      // 分享不放大底图，静图动效由字幕和进度线提供。
+      const zoom = kind === 'episode' && !info.animated ? 1 + pulse * 0.055 : 1;
       ctx.drawImage(image, geo.sx, geo.sy, geo.sw, geo.sh,
         width * (1 - zoom) / 2, height * (1 - zoom) / 2, width * zoom, height * zoom);
       const unit = Math.min(width, height);
@@ -1886,8 +1910,12 @@
         ctx.fillText(value, left, baseline, max);
       };
       const shade = ctx.createLinearGradient(0, 0, 0, height);
-      shade.addColorStop(0, 'rgba(16,12,24,.28)');
-      shade.addColorStop(0.38, 'rgba(16,12,24,.08)');
+      if (kind === 'episode') {
+        shade.addColorStop(0, 'rgba(16,12,24,.28)');
+        shade.addColorStop(0.38, 'rgba(16,12,24,.08)');
+      } else {
+        shade.addColorStop(Math.max(0, 1 - unit * (kind === 'lyrics' ? .31 + .103 * lines.length : .36) / height), 'rgba(16,12,24,0)');
+      }
       shade.addColorStop(1, 'rgba(12,9,20,.96)');
       ctx.fillStyle = shade;
       ctx.fillRect(0, 0, width, height);
@@ -1903,22 +1931,23 @@
         }
       }
       if (kind === 'lyrics') {
+        const scale = unit / 540;
         const active = Math.floor(progress * lines.length);
         lines.forEach((line, i) => {
           const base = height - pad - (lines.length - i) * unit * .103;
           if (i === active) {
             ctx.fillStyle = accent;
-            ctx.fillRect(pad, base - 29, 5, 32);
+            ctx.fillRect(pad, base - 29 * scale, 5 * scale, 32 * scale);
           }
-          text(line, pad + 17, base, i === active ? 35 : 29, i === active ? '#fff' : '#dfdce5', width - pad * 2 - 17);
+          text(line, pad + 17 * scale, base, (i === active ? 35 : 29) * scale, i === active ? '#fff' : '#dfdce5', width - pad * 2 - 17 * scale);
         });
-        text(title, pad, height - pad, 21, '#ffb3bf');
+        text(title, pad, height - pad, 21 * scale, '#ffb3bf');
       } else {
         text(title, pad, height - pad - unit * (lines.length ? .098 : .035), unit * .09);
         if (lines.length) text(lines[0], pad, height - pad, unit * .046, '#efdfe6');
       }
       ctx.fillStyle = accent;
-      ctx.fillRect(pad, height - pad * .45, unit * (.08 + pulse * .22), 4);
+      ctx.fillRect(pad, height - pad * .45, unit * (.08 + pulse * .22), Math.max(1, unit / 120));
       ctx.restore();
     }
     return { width, height, label, draw };
@@ -2254,7 +2283,7 @@
   }
 
   // 原 GIF 只在首个图形控制块之前插入一幅带局部调色板的完整图，保留原帧压缩数据和循环扩展。
-  function prependGifCover(buffer, ctx) {
+  function prependGifCover(buffer, ctx, maxBytes) {
     const src = new Uint8Array(buffer);
     let offset = 13 + ((src[10] & 128) ? 3 * (2 << (src[10] & 7)) : 0);
     while (src[offset] === 0x21 && [0xff, 0xfe].includes(src[offset + 1])) {
@@ -2266,7 +2295,7 @@
     const gif = NcmDynamicGifEncoder.GIFEncoder({ auto: false });
     writeGifFrame(gif, ctx, 20, 0);
     const cover = gif.bytesView();
-    if (src.length + cover.length > MAX_BYTES) return null;
+    if (src.length + cover.length > maxBytes) return null;
     const out = new Uint8Array(src.length + cover.length);
     out.set(src.subarray(0, offset));
     writeFourCC(out, 0, 'GIF89a');
@@ -2275,20 +2304,55 @@
     return out.buffer;
   }
 
+  // 仅添加封面时沿用已有 WebP 的 ANMF 块。封面播放后清空画布，避免污染原本的局部首帧。
+  async function prependWebpCover(buffer, canvas, quality, maxBytes) {
+    const frame = extractSingleFrameWebpPayload(await canvasToWebpBuffer(canvas, quality));
+    const prefix = new Uint8Array(muxAnimatedWebp([{ ...frame, durationMs: 16 }], canvas.width, canvas.height), 44);
+    if (buffer.byteLength + prefix.length > maxBytes) return null;
+    prefix[23] = 3;
+    const src = new Uint8Array(buffer), view = new DataView(buffer);
+    const end = view.getUint32(4, true) + 8;
+    let flags, anim = false;
+    for (let i = 12; i + 8 <= end;) {
+      const name = String.fromCharCode(...src.subarray(i, i + 4));
+      const bytes = view.getUint32(i + 4, true);
+      if (name === 'VP8X' && bytes === 10) flags = i + 8;
+      if (name === 'ANIM') anim = true;
+      if (name === 'ANMF') {
+        if (!anim || !flags) return null;
+        const out = new Uint8Array(end + prefix.length);
+        out.set(src.subarray(0, i));
+        out.set(prefix, i);
+        out.set(src.subarray(i, end), i + prefix.length);
+        if (frame.hasAlpha) out[flags] |= 0x10;
+        writeU32LE(out, 4, out.byteLength - 8);
+        return out.buffer;
+      }
+      i += 8 + bytes + (bytes & 1);
+    }
+    return null;
+  }
+
   // 预览和输出共用一套逐帧绘制逻辑。只保留当前解码帧，避免长动图占满内存。
-  async function prepareShareImage(buffer, info, template, format, coverMode, coverFile, choose, report) {
+  async function prepareShareImage(buffer, info, template, options, coverMode, coverFile, choose, report) {
     if (!info.animated && !template) throw new Error('未检测到多帧动图，请重新选图。');
-    const direct = !template && (format === 'auto' || format === info.format);
-    if (direct && coverMode === 'none' && buffer.byteLength <= MAX_BYTES) return buffer;
-    const gifMode = format === 'GIF' || (format === 'auto' && (!!template || info.format === 'GIF'));
-    const width = template?.width || info.width, height = template?.height || info.height;
-    const prefixOnly = direct && info.format === 'GIF' && coverMode === 'image' && width * height <= 4096 * 4096;
+    const { geo, format, quality, maxBytes } = options;
+    const width = geo.outW, height = geo.outH;
+    const unchanged = !template && width === info.width && height === info.height;
+    const direct = unchanged && (format === 'source' || (format === info.format && !options.recompress));
+    if (direct && coverMode === 'none' && buffer.byteLength <= maxBytes) return buffer;
+    const gifMode = format === 'GIF' || (format === 'source' && info.format === 'GIF');
+    const prefixOnly = direct && !Number.isFinite(maxBytes) && info.format === 'GIF' &&
+      coverMode === 'image' && width * height <= 4096 * 4096;
     let decoder, bitmap, poster;
     try {
       if (info.animated && !prefixOnly) {
         const mime = decoderMimeOf(info.format);
-        if (typeof ImageDecoder !== 'function' || !(await ImageDecoder.isTypeSupported(mime))) {
-          throw new Error('当前浏览器不支持逐帧解码，请用原文件直传或换用新版 Edge / Chrome。');
+        if (typeof ImageDecoder !== 'function' || !(await ImageDecoder.isTypeSupported(mime)) ||
+            (!gifMode && !(await canBrowserTranscodeWebp()))) {
+          if (unchanged && coverMode === 'none' && buffer.byteLength <= maxBytes &&
+              confirm('浏览器无法完成转码。是否改用原始 ' + info.format + ' 动图？部分客户端可能只显示首帧。')) return buffer;
+          throw new Error('无法完成转码，请选原文件直传或换用新版 Edge / Chrome。');
         }
         decoder = new ImageDecoder({ data: buffer, type: mime, preferAnimation: true });
         await decoder.tracks.ready;
@@ -2303,7 +2367,7 @@
         const { width: w, height: h } = ctx.canvas;
         ctx.clearRect(0, 0, w, h);
         if (index === -1) {
-          const scale = Math.max(w / poster.width, h / poster.height);
+          const scale = Math.min(w / poster.width, h / poster.height);
           const dw = poster.width * scale, dh = poster.height * scale;
           ctx.drawImage(poster, (w - dw) / 2, (h - dh) / 2, dw, dh);
           return;
@@ -2311,12 +2375,16 @@
         const image = decoder ? (await decoder.decode({ frameIndex: index })).image : bitmap;
         try {
           if (template) template.draw(ctx, image, index / count);
-          else ctx.drawImage(image, 0, 0, w, h);
+          else ctx.drawImage(image, geo.sx, geo.sy, geo.sw, geo.sh, 0, 0, w, h);
           return decoder ? (image.duration || 100000) / 1000 : 50;
         } finally { if (decoder) image.close(); }
       }
 
       let cover = 0;
+      if (geo.sw !== info.width || geo.sh !== info.height) {
+        const crop = await choose({ width, height, count, paint, crop: geo, info });
+        if (crop === null) return null;
+      }
       if (coverMode !== 'none') {
         if (coverMode === 'image') {
           if (!coverFile) throw new Error('请先选择首帧静图。');
@@ -2324,23 +2392,23 @@
         }
         cover = await choose({ width, height, count, paint, external: !!poster });
         if (cover === null) return null;
-        if (!cover && direct && buffer.byteLength <= MAX_BYTES) return buffer;
+        if (!cover && direct && buffer.byteLength <= maxBytes) return buffer;
       }
       const canvas = document.createElement('canvas');
       const ctx = canvas.getContext('2d', { willReadFrequently: gifMode });
-      if (cover && direct && info.format === 'GIF' && width * height <= 4096 * 4096) {
+      if (cover && direct && ['GIF', 'WEBP'].includes(info.format) && width * height <= 4096 * 4096) {
         canvas.width = width;
         canvas.height = height;
         await paint(ctx, cover);
-        const prefixed = prependGifCover(buffer, ctx);
+        const prefixed = gifMode ? prependGifCover(buffer, ctx, maxBytes)
+          : await prependWebpCover(buffer, canvas, quality, maxBytes);
         if (prefixed) return prefixed;
         if (prefixOnly) throw new Error('添加封面后 GIF 超限或文件结构不支持，请先缩小原图或选择 WebP。');
       }
-      const maxEdge = Math.max(width, height);
-      const start = Math.min(1, (gifMode ? 960 : 1280) / maxEdge);
-      for (const factor of [1, .85, .72, .52, .38, .28]) {
-        canvas.width = Math.max(1, Math.round(width * start * factor));
-        canvas.height = Math.max(1, Math.round(height * start * factor));
+      for (const factor of (Number.isFinite(maxBytes) ? [1, .9, .8, .7, .6, .5] : [1])) {
+        canvas.width = Math.max(1, Math.round(width * factor));
+        canvas.height = Math.max(1, Math.round(height * factor));
+        ctx.imageSmoothingQuality = 'high';
         const frames = [], gif = gifMode ? NcmDynamicGifEncoder.GIFEncoder() : null;
         let bytes = 44, elapsed = 0, encodedTime = 0;
         for (let i = cover ? -1 : 0; i < count; i++) {
@@ -2358,18 +2426,18 @@
             writeGifFrame(gif, ctx, delay, repeat);
             bytes = gif.bytesView().length + 1;
           } else {
-            const frame = extractSingleFrameWebpPayload(await canvasToWebpBuffer(canvas, .83));
+            const frame = extractSingleFrameWebpPayload(await canvasToWebpBuffer(canvas, quality));
             bytes += 24 + frame.imageChunk.length + (frame.alphChunk?.length || 0);
             frames.push({ ...frame, durationMs: delay });
           }
-          if (bytes > MAX_BYTES) break;
+          if (bytes > maxBytes) break;
         }
-        if (bytes > MAX_BYTES) continue;
+        if (bytes > maxBytes) continue;
         if (!gif) return muxAnimatedWebp(frames, canvas.width, canvas.height, loops);
         gif.finish();
         return gif.bytes().buffer;
       }
-      throw new Error('保留全部帧后仍超过 5 MiB，请缩短动图或选择 WebP。');
+      throw new Error('缩至一半后仍超过 5 MiB。请关闭体积限制或手动调整画质、长边。');
     } finally {
       decoder?.close();
       bitmap?.close();
@@ -2388,10 +2456,14 @@
       <label ${linked ? '' : 'hidden'}><input data-share="make" type="checkbox"> 用底图制作${lyrics ? '逐句高亮歌词卡' : '音乐卡片'}</label>
       <input data-share="title" hidden maxlength="80" placeholder="${lyrics ? '歌名 · 歌手（选填）' : '卡片作品名'}">
       <textarea data-share="lines" hidden rows="${lyrics ? 4 : 1}" maxlength="400" placeholder="${lyrics ? '输入 1 至 4 行歌词，每行一句' : '歌手或作者（选填）'}"></textarea>
-      <div class="dm-fields">
-        <select data-share="format" aria-label="输出格式"><option value="auto">格式 · 自动</option><option value="GIF">GIF · 电脑兼容</option><option value="WEBP">WebP · 手机预览</option></select>
-        <select data-share="cover" aria-label="首帧设置"><option value="none">保留首帧</option><option value="frame">从动图选首帧</option><option value="image">另选首帧静图</option></select>
+      <div class="dm-image-options">
+        <label>输出格式<select data-share="format"><option value="WEBP">WebP · 动效优先</option><option value="source">保留原文件</option><option value="GIF">GIF · 有限色</option></select></label>
+        <label>静态展示<select data-share="cover"><option value="none">保留首帧</option><option value="frame">从动图选首帧</option><option value="image">另选首帧静图</option></select></label>
+        <label>画面比例<select data-share="ratio"><option value="">原比例 · 不裁剪</option><option>1:1</option><option>3:4</option><option>4:3</option><option>9:16</option><option>16:9</option></select></label>
+        <label>输出长边<select data-share="edge"><option value="0">原图像素</option><option value="1920">1920 px</option><option value="1280">1280 px</option><option value="960">960 px</option><option value="720">720 px</option><option value="480">480 px</option></select></label>
       </div>
+      <label class="dm-slider">WebP 编码质量 <input data-share="quality" type="range" min="50" max="100" value="94"><output data-share="qualityValue">94</output></label>
+      <label><input type="checkbox" data-share="limit"> 超过 5 MiB 时允许缩小尺寸</label>
       <input type="file" data-share="coverFile" aria-label="首帧静图" accept="image/jpeg,image/png,image/webp" hidden>
       <small data-share="hint"></small>
       <div class="dm-fields">
@@ -2406,11 +2478,14 @@
           <input data-share="slider" type="range" aria-label="选择首帧" min="0">
           <button type="button" data-share="next" aria-label="下一帧" style="flex:none">›</button>
         </div>
+        <label class="dm-slider" hidden>裁剪位置<input type="range" data-share="align" min="0" max="100" value="50"></label>
         <div class="dm-fields"><button type="button" data-share="cancel">取消</button><button type="button" data-share="use">使用此首帧</button></div>
       </div>
       <small data-share="file" role="status"></small>
       <a data-share="original" target="_blank" rel="noopener noreferrer" hidden>查看上传原图 ↗</a>
-      <label hidden><input data-share="raw" type="checkbox"> 实验选项：用本次 NOS 原图 ID 替代登记的原图 ID，可能发布失败</label>
+      <label hidden><input data-share="motion" type="checkbox"> 预览直接引用已验帧的动图（实验）</label>
+      <label hidden><input data-share="raw" type="checkbox"> 详情直接引用上传原图（实验）</label>
+      <small data-share="motionHint" hidden>平台可能重新缩放、忽略或拒绝。关闭实验选项可使用网易云登记的图片。</small>
       <textarea data-share="msg" rows="3" maxlength="1000" placeholder="动态正文（选填）" aria-label="动态正文"></textarea>
       <button type="button" data-share="publish" disabled>确认并公开发布动态</button>
       <small data-share="status" role="status"></small>
@@ -2422,21 +2497,29 @@
     const upload = field('upload'), publish = field('publish'), raw = field('raw');
     const file = field('file'), status = field('status'), original = field('original'), eventLink = field('event');
     const format = field('format'), cover = field('cover'), coverFile = field('coverFile');
+    const ratio = field('ratio'), edge = field('edge'), quality = field('quality'), limit = field('limit');
+    const motion = field('motion'), align = field('align');
     let staged, busy = false, session = 0, cancelPicker;
     function sync() {
       title.hidden = lines.hidden = !make.checked;
       coverFile.hidden = cover.value !== 'image';
       field('resource').hidden = type.value === 'noresource';
-      field('hint').textContent = (make.checked
-        ? '静图或动图居中裁成 ' + (lyrics ? '3:4' : '1:1') + '，自动模式生成 GIF。'
-        : '选择 GIF、APNG 或动画 WebP。自动模式优先保留 5 MiB 内的原文件。') +
-        (cover.value === 'image' ? '先选静图，再选素材。静图居中裁切并置顶。' :
+      const editing = make.checked || !!ratio.value || edge.value !== '0' || limit.checked;
+      format.querySelector('[value=source]').disabled = editing;
+      if (editing && format.value === 'source') format.value = 'WEBP';
+      quality.parentElement.hidden = format.value !== 'WEBP';
+      field('qualityValue').value = quality.value;
+      field('hint').textContent = (format.value === 'WEBP'
+        ? 'GIF / APNG 将转为动画 WebP。无需编辑的 WebP 保留原文件。'
+        : format.value === 'GIF' ? 'GIF 可能出现色带，部分预览只显示一帧。' : '不改动原文件。添加首帧时 APNG 会转为 WebP。') +
+        (ratio.value ? '选图后可预览并调整裁剪位置。' : '') +
+        (cover.value === 'image' ? '先选静图，再选素材。静图按比例完整放入画面。' :
           cover.value === 'frame' ? '选图后可逐帧预览，选中画面会短暂插入开头。' : '') +
-        (format.value === 'WEBP' ? '部分电脑客户端可能不显示 WebP。' : 'GIF 颜色和透明度有限。');
+        (limit.checked ? '优先保留所有帧，最多缩至一半。' : '超过 5 MiB 会在上传前提示，平台可能拒绝。');
       for (const el of pane.querySelectorAll('input,textarea,button,select')) el.disabled = busy;
-      for (const el of [make, title, lines, upload, cover, coverFile, format]) el.disabled = busy || !!staged;
+      for (const el of [make, title, lines, upload, cover, coverFile, format, ratio, edge, quality, limit]) el.disabled = busy || !!staged;
       type.disabled = busy || !!staged && (linked || staged.sent);
-      if (staged?.sent) raw.disabled = field('resource').disabled = field('msg').disabled = true;
+      if (staged?.sent) raw.disabled = motion.disabled = field('resource').disabled = field('msg').disabled = true;
       publish.disabled = busy || !staged || staged.sent;
     }
     function reset() {
@@ -2444,10 +2527,11 @@
       cancelPicker?.();
       busy = false;
       staged = null;
-      type.selectedIndex = format.selectedIndex = cover.selectedIndex = 0;
-      make.checked = raw.checked = false;
-      raw.parentElement.hidden = true;
-      for (const el of pane.querySelectorAll('input:not([type=checkbox]),textarea')) el.value = '';
+      type.selectedIndex = format.selectedIndex = cover.selectedIndex = ratio.selectedIndex = edge.selectedIndex = 0;
+      make.checked = raw.checked = limit.checked = motion.checked = false;
+      quality.value = '94';
+      raw.parentElement.hidden = motion.parentElement.hidden = field('motionHint').hidden = true;
+      for (const el of pane.querySelectorAll('input:not([type=checkbox]):not([type=range]),textarea')) el.value = '';
       for (const link of [original, eventLink]) {
         link.hidden = true;
         link.removeAttribute('href');
@@ -2455,13 +2539,16 @@
       file.textContent = status.textContent = '';
       sync();
     }
-    function pickCover({ width, height, count, paint, external }) {
+    function pickCover({ width, height, count, paint, external, crop, info }) {
       const box = field('picker'), slider = field('slider'), use = field('use');
       const canvas = box.querySelector('canvas');
       const scale = Math.min(1, 480 / Math.max(width, height));
       canvas.width = Math.max(1, Math.round(width * scale));
       canvas.height = Math.max(1, Math.round(height * scale));
-      field('controls').hidden = external;
+      field('controls').hidden = !!external || !!crop;
+      align.parentElement.hidden = !crop;
+      align.value = '50';
+      use.textContent = crop ? '确认裁剪' : '使用此首帧';
       slider.max = String(count - 1);
       slider.value = '0';
       file.textContent = '';
@@ -2474,7 +2561,7 @@
           sequence++;
           cancelPicker = null;
           box.hidden = true;
-          slider.oninput = field('prev').onclick = field('next').onclick = null;
+          slider.oninput = align.oninput = field('prev').onclick = field('next').onclick = null;
           use.onclick = field('cancel').onclick = null;
           canvas.width = 1;
           resolve(value);
@@ -2483,7 +2570,14 @@
           const seq = ++sequence;
           use.disabled = true;
           const index = external ? -1 : Number(slider.value);
-          field('counter').textContent = external ? '首帧静图 · 居中裁切' : '第 ' + (index + 1) + ' / ' + count + ' 帧';
+          if (crop) {
+            crop.sx = Math.round((info.width - crop.sw) * Number(align.value) / 100);
+            crop.sy = Math.round((info.height - crop.sh) * Number(align.value) / 100);
+            field('counter').textContent = width + '×' + height + ' · ' +
+              (info.width === crop.sw ? '从上到下' : '从左到右') + ' ' + align.value + '%';
+          } else {
+            field('counter').textContent = external ? '首帧静图 · 完整显示' : '第 ' + (index + 1) + ' / ' + count + ' 帧';
+          }
           const preview = document.createElement('canvas');
           preview.width = canvas.width;
           preview.height = canvas.height;
@@ -2499,7 +2593,7 @@
             if (sequence === seq) field('counter').textContent = '预览失败，请重新选帧或取消。';
           }
         }
-        slider.oninput = show;
+        slider.oninput = align.oninput = show;
         field('prev').onclick = () => { slider.stepDown(); show(); };
         field('next').onclick = () => { slider.stepUp(); show(); };
         use.onclick = () => finish(selected);
@@ -2507,7 +2601,8 @@
         show();
       });
     }
-    make.onchange = format.onchange = cover.onchange = type.onchange = sync;
+    make.onchange = format.onchange = cover.onchange = type.onchange = ratio.onchange = edge.onchange = limit.onchange = sync;
+    quality.oninput = () => { field('qualityValue').value = quality.value; };
     field('clear').onclick = reset;
     upload.onclick = async () => {
       const user = currentUser, epoch = session;
@@ -2537,9 +2632,18 @@
             throw new Error('首帧请选 PNG、JPEG 或 WebP 静图。');
         }
         if (epoch !== session) return;
-        const template = make.checked ? makeCoverTemplate(info, name, '', 50, kind, list) : null;
+        const geo = computeGeometry(info.width, info.height, {
+          geometry: ratio.value ? 'aspect' : 'preserve', aspect: ratio.value.split(':').map(Number),
+          targetSize: Number(edge.value), alignPercent: 50,
+        });
+        const options = {
+          geo, format: format.value, quality: Number(quality.value) / 100,
+          recompress: format.value === 'WEBP' && quality.value !== quality.defaultValue,
+          maxBytes: limit.checked ? MAX_BYTES : Infinity,
+        };
+        const template = make.checked ? makeCoverTemplate(info, name, '', 50, kind, list, geo) : null;
         let coverLabel = '';
-        const buffer = await prepareShareImage(source, info, template, format.value, cover.value, poster, async options => {
+        const buffer = await prepareShareImage(source, info, template, options, cover.value, poster, async options => {
           if (epoch !== session) return null;
           const selected = await pickCover(options);
           if (selected) coverLabel = '首帧：' + (poster ? poster.name : '第 ' + (selected + 1) + ' 帧');
@@ -2549,22 +2653,31 @@
         if (!buffer) return report('已取消，未上传。');
         const output = inspectImageBuffer(buffer);
         if (!output.animated) throw new Error('未检测到多帧动图，请重新选图。');
-        const description = [picked.name, coverLabel, make.checked ? [name, ...list].join(' / ') : '',
-          output.format + ' · ' + output.width + '×' + output.height + ' · ' + output.frames + ' 帧'].filter(Boolean).join(' · ');
+        const describe = (meta, bytes) => meta.format + ' · ' + meta.width + '×' + meta.height + ' · ' +
+          meta.frames + ' 帧 · ' + (bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KiB' : (bytes / 1048576).toFixed(2) + ' MiB');
+        const description = [picked.name, coverLabel, make.checked ? [name, ...list].join(' / ') : ''].filter(Boolean).join(' · ') +
+          (source === buffer ? '\n原文件直传：' : '\n原图：' + describe(info, source.byteLength) + '\n上传：') +
+          describe(output, buffer.byteLength);
         if (epoch !== session) return;
         if (!window.confirm('账号：' + user.nickname + '（' + user.uid + '）\n' + description +
+            (buffer.byteLength > MAX_BYTES ? '\n超过 5 MiB，平台可能拒绝。当前选择不会自动缩小。' : '') +
             '\n仅上传配图到网易云并验帧，文件可能留存。此步不会发布动态，继续吗？')) return report('已取消上传。');
         const result = await uploadEventPicture(user, buffer, report);
         if (epoch !== session) return;
         const read = result.original;
         staged = { ...result, description, user, sent: false };
-        raw.parentElement.hidden = result.docId === result.pic.originId;
+        raw.parentElement.hidden = !read.animated || result.docId === result.pic.originId;
+        motion.checked = !!read.animated;
+        motion.parentElement.hidden = field('motionHint').hidden = !motion.checked;
         if (read.url) {
           original.href = read.url;
           original.hidden = false;
         }
         report('配图已登记，尚未发布。\n' + description + '\n上传原图：' +
           (read.error ? '未能验帧（' + read.error + '）' : read.format + ' · ' + read.frames + ' 帧' + (read.animated ? '' : '，已变为静图')) +
+          '\nCDN 360×360 测试：' + (result.scaled.error ? '未能验帧' :
+            result.scaled.format + ' · ' + result.scaled.frames + ' 帧' + (result.scaled.animated ? '' : '，缩放后仅剩静图')) +
+          (!motion.checked ? '\n未确认上传原图有动画，将使用平台登记的预览图。' : '') +
           (!result.pic.pcSquareId || !result.pic.pcRectangleId ? '\n未返回完整电脑缩略图，电脑端可能不显示。' : ''));
       } catch (err) {
         if (epoch === session) file.textContent = '未发布。' + err.message;
@@ -2582,10 +2695,17 @@
       if (shareType !== 'noresource' && !resource) return status.textContent = '请填写有效的' + resourceName + ' ID 或对应链接。';
       const msg = field('msg').value.trim();
       const pic = { ...draft.pic };
-      if (raw.checked) pic.originId = draft.docId;
+      if (raw.checked && draft.original.animated) pic.originId = draft.docId;
+      // 平台对 GIF 生成的四种缩略图可能均为静图。只允许引用本次已验帧的原图，
+      // 保留 originJpgId，供只读静图的客户端使用登记时生成的首帧。
+      const preferMotion = motion.checked && draft.original.animated;
+      if (preferMotion) {
+        for (const key of ['squareId', 'rectangleId', 'pcSquareId', 'pcRectangleId']) pic[key] = draft.docId;
+      }
       const destination = resource ? resourceName + ' ID ' + resource : '不关联作品';
       if (!window.confirm('公开发布到网易云动态？\n账号：' + user.nickname + '（' + user.uid + '）\n' +
           destination + '\n配图：' + description + (raw.checked ? '（实验原图 ID）' : '') +
+          (preferMotion ? '\n预览将尝试引用已验帧的原动图，平台可能忽略或拒绝。' : '\n预览使用平台生成的缩略图。') +
           '\n正文：' + (msg || '（空）') + '\n其他用户可能看到这条动态，动效可能丢失。')) return;
       busy = true;
       sync();
@@ -2617,11 +2737,12 @@
         }
         const receipt = '已提交动态' + (id ? ' ' + id : '') + '。';
         status.textContent = receipt + '正在回读配图…';
-        const observed = await verifyEventPicture(user, id, result.event, pic).catch(() => null);
+        const observed = await verifyEventPicture(user, id, result.event, pic, draft.pic).catch(() => null);
         if (epoch !== session) return;
         status.textContent = receipt + (!observed ? '未能核实发布后的配图，请稍后查看动态。' :
           '\n' + observed.map(img => img.label + '：' + (!img.frames ? '未能核实' :
-            img.format + ' · ' + img.frames + ' 帧' + (img.animated ? '' : '，已变为静图'))).join('\n'));
+            img.format + ' · ' + img.frames + ' 帧 · ' + img.width + '×' + img.height +
+              (img.animated ? '' : '，已变为静图') + (img.reverted ? '（平台缩略图）' : ''))).join('\n'));
       } catch (err) {
         if (epoch === session) status.textContent = draft.sent ? '发布结果未知，未自动重试。请先核对个人动态。' : '未发布。' + err.message;
       } finally {
